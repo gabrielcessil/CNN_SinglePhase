@@ -92,10 +92,9 @@ class MeanBiasError(nn.Module):
     
 
 class PearsonCorr(nn.Module):
-    def __init__(self, N_samples=None, eps=1e-16, reverse=False):
+    def __init__(self, eps=1e-16, reverse=False):
         super(PearsonCorr, self).__init__()
         self.eps=eps
-        self.N_samples=N_samples 
         self.reverse = reverse
         
     def forward(self, output, target):
@@ -105,11 +104,6 @@ class PearsonCorr(nn.Module):
         # 1. Flatten the tensors to treat all cells as a single distribution
         o = output.flatten()
         t = target.flatten()
-        
-        if self.N_samples is not None:         
-            indx = torch.randperm(o.size(0))[:self.N_samples]
-            o = o[indx]
-            t = t[indx]
         
         # 2. Centering (Subtract the mean)
         o_mu = o - o.mean()
@@ -148,42 +142,12 @@ class Divergent_2(nn.Module):
             
         if output.shape[1] < 3 or target.shape[1] < 3:
             raise ValueError(f"Shape mismatch: output {output.shape} or target {target.shape} need to have at least 3 channels (z,y,x)")
-    
+                    
+        out_div =  (output[:, 0, 2:  , 1:-1, 1:-1] - output[:, 0,  :-2, 1:-1, 1:-1]) / 2.0
+        out_div += (output[:, 1, 1:-1, 2:  , 1:-1] - output[:, 1, 1:-1,  :-2, 1:-1]) / 2.0
+        out_div += (output[:, 2, 1:-1, 1:-1, 2:  ] - output[:, 2, 1:-1, 1:-1,  :-2]) / 2.0
         
-        mag     = (target[:, 0:1]**2 + target[:, 1:2]**2 + target[:, 2:3]**2)[:, 0, 1:-1, 1:-1, 1:-1 ]
-        
-        mag_cent= mag > 1e-16
-        
-        out_div =  mag_cent * (output[:, 0, 2:  , 1:-1, 1:-1] - output[:, 0,  :-2, 1:-1, 1:-1]) / 2.0
-        out_div += mag_cent * (output[:, 1, 1:-1, 2:  , 1:-1] - output[:, 1, 1:-1,  :-2, 1:-1]) / 2.0
-        out_div += mag_cent * (output[:, 2, 1:-1, 1:-1, 2:  ] - output[:, 2, 1:-1, 1:-1,  :-2]) / 2.0
-        
-        """
-        slice_idx   = 60
-        
-        rho_val     = target[0, 3, :, :, slice_idx].cpu().numpy()
-        error_val   = out_div[0, :, :, slice_idx].cpu().numpy() 
 
-        fig, ax = plt.subplots(1, 3, figsize=(15, 5))
-        
-        im0 = ax[0].imshow(mag[0,:,:, slice_idx].cpu().numpy(), cmap='jet')
-        ax[0].set_title("Velocity Magnitude")
-        plt.colorbar(im0, ax=ax[0])
-        
-        im1 = ax[1].imshow(rho_val, cmap='viridis')
-        ax[1].set_title("Density ($\\rho$)")
-        plt.colorbar(im1, ax=ax[1])
-        
-        # Colormap divergente para o erro (seismic: azul é negativo, vermelho positivo)
-        v_limit = np.max(np.abs(error_val)) * 0.5 # Ajuste de contraste
-        im2 = ax[2].imshow(error_val, cmap='seismic', vmin=-v_limit, vmax=v_limit)
-        ax[2].set_title("$\\nabla \cdot \mathbf{u}$")
-        plt.colorbar(im2, ax=ax[2])
-        
-        plt.suptitle(f"Physical Consistency Check - Slice {slice_idx}")
-        plt.tight_layout()
-        plt.show()
-        """
         return out_div[mag>1e-16].abs().mean()
     
 
