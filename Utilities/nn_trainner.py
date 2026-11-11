@@ -512,10 +512,7 @@ def init_weights_normal(m):
     return init_weights_normal
 
 def disable_all_biases(model):
-    """
-    Iterates through a PyTorch model and completely removes the bias 
-    parameter from all Convolutional and Linear layers.
-    """
+
     for name, module in model.named_modules():
         
         # Target Conv and Linear layers (the usual suspects for biases)

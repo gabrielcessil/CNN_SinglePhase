@@ -498,4 +498,130 @@ class Extended_DannyKo(nn.Module):
             mask    = mask.expand(-1, out.shape[1], -1, -1, -1)
             return out * mask
          
+
+class Modified_DannyKo(nn.Module):
+    def __init__(self, bin_input=True):
+        super().__init__() 
+                
+        self.bin_input = bin_input
+        
+        self.x_model = Base_Unet(
+            input_channels=1,
+            output_channels=1,
+            filter_num=10,
+            filter_num_increase=2,
+            filter_size=4,
+            activation='selu',
+            momentum=0.01,
+            dropout=0.2,
+            res_num=4,
+            bin_input=bin_input)
+     
+        # Uses predictions of x to predict y using symmetry
+        self.y_model = Ux2Uy(self.x_model)
+        
+        self.z_model = Base_Unet(
+            input_channels=1,
+            output_channels=1,
+            filter_num=10,
+            filter_num_increase=2,
+            filter_size=4,
+            activation='selu',
+            momentum=0.01,
+            dropout=0.1,
+            res_num=4,
+            bin_input=bin_input)
+        
+        self.p_model = Base_Unet(
+            input_channels=1,
+            output_channels=1,
+            filter_num=10,
+            filter_num_increase=2,
+            filter_size=4,
+            activation='selu',
+            momentum=0.01,
+            dropout=0.1,
+            res_num=4,
+            bin_input=bin_input)
+        
+        self.concat = Channel_Concat()
+        
+        self.main_model = Base_Unet(
+            input_channels=4,
+            output_channels=3,
+            filter_num=9,
+            filter_num_increase=1,
+            filter_size=3,
+            activation='selu',
+            momentum=0.01,
+            dropout=0.001,
+            res_num=3,
+            bin_input=bin_input)
+
+        self.main_head = nn.Sequential(
+            nn.Conv3d(in_channels=3,
+                      out_channels=3, 
+                      kernel_size=3,
+                      stride=1, 
+                      padding=1),
+
+            nn.Conv3d(in_channels=3,
+                      out_channels=3, 
+                      kernel_size=1,
+                      stride=1, 
+                      padding=0),
+
+            nn.Conv3d(in_channels=3,
+                      out_channels=3, 
+                      kernel_size=1,
+                      stride=1, 
+                      padding=0),
+        )
+    
+    # Modified to freeze sub-models
+    def train(self, mode=True):
+        # 1. Call the standard train method for the main_model
+        super().train(mode)
+        
+        # 2. Force the sub-models back to eval mode immediately
+        self.x_model.eval()
+        self.y_model.eval()
+        self.z_model.eval()
+        self.p_model.eval()
+        return self
+    
+        
+    def forward(self, x):
+        if self.bin_input: x = (x > 0).to(torch.float32)
+        
+        with torch.no_grad():
+            x_out = self.x_model.predict(x)
+            y_out = self.y_model.predict(x)
+            z_out = self.z_model.predict(x)
+            p_out = self.p_model.predict(x)
+                            
+        combined = self.concat(z_out, y_out, x_out, p_out)
+        
+        delta_zyx = self.main_model(combined)
+        
+        output_corrected = self.concat( z_out + delta_zyx[0:1, :, :,:,:], # Residual sum
+                                        y_out + delta_zyx[1:2, :, :,:,:], # Residual sum
+                                        x_out + delta_zyx[2:3, :, :,:,:], # Residual sum 
+                                        )
+        final_output = self.main_head(output_corrected)
+
+        return self.concat(final_out,p_out)
+    
+    def predict(self, x):
+        
+        if self.bin_input: x = (x > 0).to(torch.float32)
+        
+        with torch.no_grad():
+            out     = self.forward(x)
+
+            # Mask Output, making solid always zero
+            mask    = (x > 0).to(torch.float32) 
+            mask    = mask.expand(-1, out.shape[1], -1, -1, -1)
+            return out * mask
+         
     

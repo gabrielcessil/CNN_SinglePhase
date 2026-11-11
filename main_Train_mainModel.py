@@ -129,7 +129,7 @@ loss_functions  = {
     "PI-MSE":                  {"obj":  lf.MSE_Divergent(div_weight=3),              "Thresholded": False},
     # Perfomance analysis Loss Functions:   "Thresholded" = True, to evaluate in final prediction mode
     "Divergent":               {"obj":  lf.Divergent(),                              "Thresholded": True}, 
-    "MSE in Void Space":       {"obj":  lf.Mask_LossFunction(nn.MSELoss()),          "Thresholded": True}, 
+    "MSE":                     {"obj":  nn.MSELoss(),                                "Thresholded": True}, 
     "Bias Error":              {"obj":  lf.Mask_LossFunction(lf.MeanBiasError()),    "Thresholded": True},
     "Pearson Correlation":     {"obj":  lf.Mask_LossFunction(lf.PearsonCorr()),      "Thresholded": True},
     "NavierStokesLoss":        {"obj":  lf.NavierStokesLoss(),                       "Thresholded": True}
@@ -310,7 +310,9 @@ elif weight_init.lower() in ('zero', 'zeros'):    model.main_model.apply(nnt.ini
 elif weight_init.lower() in ('normal'):           model.main_model.apply(nnt.init_weights_normal)
 else: raise(f"Weights initialization mode {weight_init} not implemented.")
 
-        
+# Disable bias and erase last layer (no residual)
+model.main_model.apply(nnt.disable_all_biases)
+nn.init.zeros_(model.main_model.main_head.weight)
 
 
 #######################################################

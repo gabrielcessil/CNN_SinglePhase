@@ -132,9 +132,9 @@ class KGE(nn.Module):
         return torch.sqrt(bias**2 + inv_corr**2)
     
     
-class Divergent_2(nn.Module):
+class Divergent(nn.Module):
     def __init__(self):
-        super(Divergent_2, self).__init__()
+        super(Divergent, self).__init__()
         
     def forward(self, output, target):
         if output.shape[0] != target.shape[0] or output.shape[2:] != target.shape[2:]:
@@ -148,13 +148,13 @@ class Divergent_2(nn.Module):
         out_div += (output[:, 2, 1:-1, 1:-1, 2:  ] - output[:, 2, 1:-1, 1:-1,  :-2]) / 2.0
         
 
-        return out_div[mag>1e-16].abs().mean()
+        return out_div.abs().mean()
     
 
 
 
 
-class Divergent(nn.Module):
+class Void_Divergent(nn.Module):
     def __init__(self):
         super(Divergent, self).__init__()
         
