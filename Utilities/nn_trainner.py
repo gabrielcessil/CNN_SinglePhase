@@ -15,43 +15,57 @@ from   typing            import Optional
 import re
 from   matplotlib.ticker import FixedLocator, FuncFormatter
 
-def full_train(model, 
+        
+def partial_train_rescale(model, 
                train_batch_loader,
                valid_loader,
                loss_functions,
                earlyStopping_loss,
                backPropagation_loss,
-               optimizer,
-               N_epochs             = 1000,
+               optimizer,                
                scheduler            = None,
-               weights_file_name    = "model_weights",
-               results_folder       = "",
-               device               = "cpu",
+               partial_epochs:int   = 100,
+               N_epochs:int         = 1000,
+               results_folder:str   = "",
+               device:str           = "cpu",
+               patience:Optional[int] = None,
+               tolerance:Optional[int] = None,
                dtype                = torch.float32):
     
     # Check the presence of 'predict' method
     if not hasattr(model, 'predict'):
         raise NotImplementedError("Model must implement 'predict' method for thresholded loss.")
+    # Check the folder 
+    if results_folder:
+        results_folder = results_folder.rstrip("/") + "/"
+        os.makedirs(results_folder, exist_ok=True)
     
     # Make sure to use same device
     model.to(device, dtype=dtype)
+        
+    # RESTORE CHECK POINT
+    last_update, start_epoch, train_costs_h, val_costs_h, best_valid_loss = resume_checkpoint(results_folder, 
+                                                                                              model, optimizer, 
+                                                                                              scheduler, device)
+
     
-    # Initialize tracking
     average_computation = 0
-    train_costs_h = []
-    val_costs_h   = []
-    best_valid_loss     = np.inf   
     train_avg_loss      = {}  
     valid_avg_loss      = {}
-    best_model_path     = weights_file_name+"_LowerValidationLoss.pth"
-    progress_points     = set(int(N_epochs * i / 100) for i in range(0, 101, 1))  
     best_model          = None
+    if patience is None:  patience  = N_epochs # Wait until the end
+    if tolerance is None: tolerance = 0        # If current loss is lower than the best
+
+    # Create a directory and file name for model
+    weights_file_name   = results_folder+"model"
+    best_model_path     = weights_file_name+"_LowerValidationLoss.pth"
 
     
+    # Get learning metrics for initial model
+    print(f"\nExecuting pre-train")
+    print(loss_functions.keys())
 
-    # Tracking performance of initial model (random noise or pre-trained models)
-    print("Validating initial model")
-    train_avg_loss, valid_avg_loss = validate_one_epoch(
+    train_avg_loss, valid_avg_loss = validate_one_epoch_rescaled(
                                           model         = model, 
                                           train_loader  = train_batch_loader,
                                           valid_loader  = valid_loader,
@@ -59,18 +73,27 @@ def full_train(model,
                                           device        = device,
                                           dtype         = dtype
                                     )
-    train_costs_h.append(train_avg_loss)
-    val_costs_h.append(valid_avg_loss)
+    max_len = max([len(k) for k in train_avg_loss.keys()]) + 2
+    print(f"{'Loss Name':<{max_len}} {'Train':<10} | {'Valid':<10}")
+    print("-" * (max_len + 25))
+    for loss_name in train_avg_loss.keys():
+        t_loss = train_avg_loss[loss_name]
+        v_loss = valid_avg_loss[loss_name]
+        print(f"{loss_name:<{max_len}} {t_loss:<10.6f} | {v_loss:<10.6f}")
     
-    print("\n\nTrainning session has started.\n")
+                
+    
     # Trainning process
-    for epoch_index in range(N_epochs):
+    end_epoch = min(start_epoch+partial_epochs, N_epochs)
+    if start_epoch >= end_epoch: raise Exception("Partial trainning not feasible, the trainning has ended already.")
+    print("\n\nTrainning session has started.\n")
+    progress_points     = set(int(N_epochs * i / 100) for i in range(0, 101, 1))  
+    for epoch_index in range(start_epoch, end_epoch):
         
         epoch_timestamp_start = time.perf_counter()
         
         # Learn updating model
-        print("Trainning")
-        model = train_one_epoch( 
+        model = train_one_epoch_rescaled( 
             model               = model,
             train_batch_loader  = train_batch_loader,
             loss_function       = loss_functions[backPropagation_loss], 
@@ -81,8 +104,7 @@ def full_train(model,
         )
         
         # Get learning metrics
-        print("Validating")
-        train_avg_loss, valid_avg_loss = validate_one_epoch(
+        train_avg_loss, valid_avg_loss = validate_one_epoch_rescaled(
                                               model         = model, 
                                               train_loader  = train_batch_loader,
                                               valid_loader  = valid_loader,
@@ -90,7 +112,6 @@ def full_train(model,
                                               device        = device,
                                               dtype         = dtype
                                         )
-        
         
         # Tracking performance
         train_costs_h.append(train_avg_loss)
@@ -101,30 +122,71 @@ def full_train(model,
         
 
         # Save tracking based on best performance
-        if valid_avg_loss[earlyStopping_loss] < best_valid_loss:
-            percent         = round((1-(valid_avg_loss[earlyStopping_loss] / best_valid_loss)) * 100, 2)
+        improvement_pct = (1 - valid_avg_loss[earlyStopping_loss] / best_valid_loss)  * 100
+        if improvement_pct > tolerance:
+            last_update     = epoch_index
             best_valid_loss = valid_avg_loss[earlyStopping_loss]
             best_model      = copy.deepcopy(model.state_dict())
-            print(f"--> New best solution for Validation dataset achieved at {epoch_index} / {N_epochs}: {best_valid_loss} ({percent:.6f}% better)")
-            torch.save(best_model, best_model_path)
+            print(f"--> New best solution for Validation dataset achieved at {epoch_index} / {N_epochs}: {best_valid_loss} ({improvement_pct:.6f}% better)")
+            atomic_torch_save(best_model, best_model_path)
+            
         
         # Save tracking based on % of epochs
         if epoch_index in progress_points:
             # Make tracking prints
-            percent = round((epoch_index / N_epochs) * 100, 2)  # Calcula o percentual relativo
+            percent     = round((epoch_index / N_epochs) * 100, 2)  # Calcula o percentual relativo
             print(f"\nExecuting epoch {epoch_index} / {N_epochs} ({percent:.1f}%)")
-            print("--> Allocated memory {} (MB) ".format(round(um.get_memory_usage())))
             print("--> Average epoch processing time (seconds): ", round(average_computation,6))
-            print(f"--> Back-Propagated Loss for trainning vs validation data: {train_avg_loss[backPropagation_loss]:.4f}, {valid_avg_loss[backPropagation_loss]:.4f}")
-            # Create a directory and file name for model
-            model_path = weights_file_name+"_ProgressTracking_{}.pth".format(round((epoch_index / N_epochs) * 100))
-            model_dir = os.path.dirname(weights_file_name)
-            if model_dir: os.makedirs(model_dir, exist_ok=True)
-            # Save model state
-            torch.save(model.state_dict(), model_path)                              # Save current model
-            # Plot loss 
-            Plot_LossHistory(train_costs_h, val_costs_h, output_path=f"{results_folder}LossHistory")
+            print("--> Back-Propagated Loss for trainning vs validation data:")
+            max_len = max([len(k) for k in train_avg_loss.keys()]) + 2
+            print(f"{'Loss Name':<{max_len}} {'Train':<10} | {'Valid':<10}")
+            print("-" * (max_len + 25))
+            for loss_name in train_avg_loss.keys():
+                t_loss = train_avg_loss[loss_name]
+                v_loss = valid_avg_loss[loss_name]
+                print(f"{loss_name:<{max_len}} {t_loss:<10.6f} | {v_loss:<10.6f}")
             
+            # Plot loss 
+            Plot_LossHistory(train_costs_h, val_costs_h, output_path=f"{results_folder}LossHistory.png")
+            # Save trainning state on checkpoint
+            checkpoint_data = {
+                'epoch':                epoch_index,
+                'last_update':          last_update,
+                'model_state_dict':     model.state_dict(),
+                'optimizer_state_dict': optimizer.state_dict(),
+                'scheduler_state_dict': scheduler.state_dict() if scheduler else None,
+                'train_costs_h':  train_costs_h,
+                'val_costs_h':    val_costs_h,
+                'best_valid_loss':      best_valid_loss,
+                'rng_state':            torch.get_rng_state().cpu().byte(),
+                'cuda_rng_state': (
+                                        [t.cpu().byte() for t in torch.cuda.get_rng_state_all()] 
+                                        if torch.cuda.is_available() else None
+                                  )
+            }
+            atomic_torch_save(checkpoint_data, results_folder+f"train_checkpoint_{epoch_index}")
+            
+        if epoch_index - last_update > patience: 
+             print(f"Patience of {patience} achieved (last update in epoch {last_update}). Resuming training...")
+             break
+    # Save trainning state on ending
+    checkpoint_data = {
+        'epoch':                epoch_index,
+        'last_update':          last_update,
+        'model_state_dict':     model.state_dict(),
+        'optimizer_state_dict': optimizer.state_dict(),
+        'scheduler_state_dict': scheduler.state_dict() if scheduler else None,
+        'train_costs_h':  train_costs_h,
+        'val_costs_h':    val_costs_h,
+        'best_valid_loss':      best_valid_loss,
+        'rng_state':            torch.get_rng_state().cpu().byte(),
+        'cuda_rng_state': (
+                                [t.cpu().byte() for t in torch.cuda.get_rng_state_all()] 
+                                if torch.cuda.is_available() else None
+                          )
+    }
+    atomic_torch_save(checkpoint_data, results_folder+f"train_checkpoint_{epoch_index}")
+    
 
 #### PARTIAL TRAINNING
 
@@ -279,7 +341,7 @@ def partial_train(model,
 
 
     
-def train_one_epoch(model, train_batch_loader, loss_function, optimizer, scheduler, dtype, device='cpu'):
+def train_one_epoch_rescaled(model, train_batch_loader, loss_function, optimizer, scheduler, dtype, device='cpu'):
     
     
     # Set model to train mode
@@ -299,9 +361,12 @@ def train_one_epoch(model, train_batch_loader, loss_function, optimizer, schedul
             optimizer.zero_grad()                   # Reset gradients 
             
             batch_outputs   = model(batch_inputs)   # Get model outputs
-            
-            loss            = loss_function["obj"](batch_outputs, batch_targets) # Get output loss
-            
+
+            if loss_function["Rescaled"]: 
+                loss            = loss_function["obj"](batch_outputs, batch_targets, batch_inputs) #, batch_inputs) # Get output loss
+            else:
+                loss            = loss_function["obj"](batch_outputs, batch_targets)
+                
             loss.backward()                         # Get gradient of the loss with respect to the model
             
             optimizer.step()                        # Update the model weights with respect to the gradient
@@ -312,11 +377,11 @@ def train_one_epoch(model, train_batch_loader, loss_function, optimizer, schedul
 
     return  model
 
-def validate_one_epoch(model, train_loader, valid_loader, loss_functions, device, dtype):
-    return get_loader_loss(model, train_loader, loss_functions, device, dtype), get_loader_loss(model, valid_loader, loss_functions, device, dtype)
+def validate_one_epoch_rescaled(model, train_loader, valid_loader, loss_functions, device, dtype):
+    return get_loader_loss_rescaled(model, train_loader, loss_functions, device, dtype), get_loader_loss_rescaled(model, valid_loader, loss_functions, device, dtype)
     
 
-def get_loader_loss(model, loader, loss_functions, device, dtype):
+def get_loader_loss_rescaled(model, loader, loss_functions, device, dtype):
     
     results = {loss_name: 0.0 for loss_name in loss_functions}
     
@@ -346,7 +411,11 @@ def get_loader_loss(model, loader, loss_functions, device, dtype):
             else: batch_outputs = model(batch_inputs)
             
             # Compute loss based on output
-            aux  = loss_function["obj"](batch_outputs, batch_targets).item()
+            if loss_function["Rescaled"]: 
+                aux  = loss_function["obj"](batch_outputs, batch_targets, batch_inputs).item()
+            else: 
+                aux  = loss_function["obj"](batch_outputs, batch_targets).item()
+                
             results[loss_name] += aux
         batch_count        += 1
         
@@ -531,6 +600,15 @@ def disable_all_biases(model):
 #****************** AUXILIARY FUNCTIONS **************#
 #######################################################
 
+def print_metrics(train_avg_loss, valid_avg_loss):
+    max_len = max([len(k) for k in train_avg_loss.keys()]) + 2
+    print(f"{'Loss Name':<{max_len}} {'Train':<10} | {'Valid':<10}")
+    print("-" * (max_len + 25))
+    for loss_name in train_avg_loss.keys():
+        t_loss = train_avg_loss[loss_name]
+        v_loss = valid_avg_loss[loss_name]
+        print(f"{loss_name:<{max_len}} {t_loss:<10.6f} | {v_loss:<10.6f}")
+        
 def freeze_on_training(models: list):
     for sub_model in models :
         sub_model.eval()                               # Disable Dropout and others

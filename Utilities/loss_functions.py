@@ -77,33 +77,78 @@ class Mask_LossFunction(nn.Module):
 
 # MY COMPOSED FUNCTIONS
     
-# Permeability Relative Percentual Error
 class MeanBiasError(nn.Module):
     def __init__(self):
         super(MeanBiasError, self).__init__()
-        
+
     def forward(self, output, target):
         if output.shape != target.shape:
             raise ValueError(f"Shape mismatch: {output.shape} vs {target.shape}")
-            
-        mean_error = 100*( (output.mean() - target.mean())/target.mean() ).abs()
-        #print(f"Means: Output={output.mean().item()}; Target={target.mean().item()}")
-        return mean_error
-    
 
+        # Calculate magnitude for multi-channel fields
+        if output.shape[1] > 1:
+            output = torch.sqrt((output[:, :3]**2).sum(dim=1))
+            target = torch.sqrt((target[:, :3]**2).sum(dim=1))
+        else:
+            output = output.squeeze(1)
+            target = target.squeeze(1)
+
+        mean_o = output.mean()
+        mean_t = target.mean()
+
+        return 100 * (mean_o - mean_t).abs() / mean_t.abs()
+
+
+class MeanBiasError_inVoid(nn.Module):
+    def __init__(self):
+        super(MeanBiasError_inVoid, self).__init__()
+
+    def forward(self, output, target, input):
+        if output.shape != target.shape:
+            raise ValueError(f"Shape mismatch: {output.shape} vs {target.shape}")
+        
+        if output.shape[1] > 1:
+            output_mag = torch.sqrt((output[:, :3]**2).sum(dim=1))
+            target_mag = torch.sqrt((target[:, :3]**2).sum(dim=1))
+        else:
+            output_mag = output.squeeze(1).abs()
+            target_mag = target.squeeze(1).abs()
+            
+        mask = input[:, 0] > 0
+        
+        mean_o = output_mag[mask].mean()
+        mean_t = target_mag[mask].mean()
+
+        mean_error = 100 * (mean_o - mean_t).abs() / mean_t.abs()
+
+        return mean_error
+        
 class PearsonCorr(nn.Module):
-    def __init__(self, eps=1e-16, reverse=False):
+    def __init__(self, N_samples=None, eps=1e-16, reverse=False):
         super(PearsonCorr, self).__init__()
         self.eps=eps
+        self.N_samples=N_samples 
         self.reverse = reverse
         
     def forward(self, output, target):
         if output.shape != target.shape:
             raise ValueError(f"Shape mismatch: {output.shape} vs {target.shape}")
+
+        if output.shape[1] > 1:
+            output = torch.sqrt((output[:, :3]**2).sum(dim=1))
+            target = torch.sqrt((target[:, :3]**2).sum(dim=1))
+        else:
+            output = output.squeeze(1)
+            target = target.squeeze(1)
             
         # 1. Flatten the tensors to treat all cells as a single distribution
         o = output.flatten()
         t = target.flatten()
+        
+        if self.N_samples is not None:         
+            indx = torch.randperm(o.size(0))[:self.N_samples]
+            o = o[indx]
+            t = t[indx]
         
         # 2. Centering (Subtract the mean)
         o_mu = o - o.mean()
@@ -115,7 +160,41 @@ class PearsonCorr(nn.Module):
         
         return corr if not self.reverse else 1-corr
     
+    
+class PearsonCorr_inVoid(nn.Module):
+    def __init__(self, eps=1e-16, reverse=False):
+        super(PearsonCorr_inVoid, self).__init__()
+        self.eps=eps
+        self.reverse = reverse
+        
+    def forward(self, output, target, input):
+        if output.shape != target.shape:
+            raise ValueError(f"Shape mismatch: {output.shape} vs {target.shape}")
 
+        
+        if output.shape[1] > 1:
+            output = torch.sqrt((output[:, :3]**2).sum(dim=1))
+            target = torch.sqrt((target[:, :3]**2).sum(dim=1))
+        else:
+            output = output.squeeze(1)
+            target = target.squeeze(1)
+            
+        mask = input[:, 0] > 0
+        
+        
+        # 1. Flatten the tensors to treat all cells as a single distribution
+        o = output[mask].flatten()
+        t = target[mask].flatten()
+        
+        # 2. Centering (Subtract the mean)
+        o_mu = o - o.mean()
+        t_mu = t - t.mean()
+        
+        numerator   = torch.sum(t_mu * o_mu)
+        denominator = torch.sqrt(torch.sum(t_mu**2)) * torch.sqrt(torch.sum(o_mu**2))
+        corr = (numerator / (denominator + self.eps))
+        
+        return corr if not self.reverse else 1-corr
     
 class KGE(nn.Module):
     def __init__(self):
@@ -142,7 +221,7 @@ class Divergent(nn.Module):
             
         if output.shape[1] < 3 or target.shape[1] < 3:
             raise ValueError(f"Shape mismatch: output {output.shape} or target {target.shape} need to have at least 3 channels (z,y,x)")
-                    
+        
         out_div =  (output[:, 0, 2:  , 1:-1, 1:-1] - output[:, 0,  :-2, 1:-1, 1:-1]) / 2.0
         out_div += (output[:, 1, 1:-1, 2:  , 1:-1] - output[:, 1, 1:-1,  :-2, 1:-1]) / 2.0
         out_div += (output[:, 2, 1:-1, 1:-1, 2:  ] - output[:, 2, 1:-1, 1:-1,  :-2]) / 2.0
@@ -151,187 +230,134 @@ class Divergent(nn.Module):
         return out_div.abs().mean()
     
 
-
-
-
-class Void_Divergent(nn.Module):
+class Divergent_inVoid(nn.Module):
     def __init__(self):
-        super(Divergent, self).__init__()
-        
-    def forward(self, output, target):
+        super(Divergent_inVoid, self).__init__()
+
+    def forward(self, output, target, input):
         if output.shape[0] != target.shape[0] or output.shape[2:] != target.shape[2:]:
             raise ValueError(f"Shape mismatch: {output.shape} vs {target.shape}")
-            
+
         if output.shape[1] < 3 or target.shape[1] < 3:
             raise ValueError(f"Shape mismatch: output {output.shape} or target {target.shape} need to have at least 3 channels (z,y,x)")
-        
-        mag     = target[:, 0:1]**2 + target[:, 1:2]**2 + target[:, 2:3]**2
-        
-        out_div = vu.d_dz(output, mag, c=0) + vu.d_dy(output, mag, c=1) + vu.d_dx(output, mag, c=2)
-        
-        
-        """
-        # Plot slice
-        slice_idx   = 60
-        v_mag       = torch.sqrt(target[0,0]**2 + target[0,1]**2 + target[0,2]**2)[1:-1, 1:-1, slice_idx].cpu().numpy()
-        rho_val     = target [0, 3, :, :, slice_idx].detach().cpu().numpy()
-        error_val   = out_div[0,    :, :, slice_idx].detach().cpu().numpy()
 
-        fig, ax = plt.subplots(1, 3, figsize=(15, 5))
+        fluid_mask = input[:, 0:1] > 0
+
+        # Divergence
+        res = vu.d_dz(output[:, 0:1], fluid_mask)
+        res += vu.d_dy(output[:, 1:2], fluid_mask)
+        res += vu.d_dx(output[:, 2:3], fluid_mask)
+
+        mask = fluid_mask[:, 0, 1:-1, 1:-1, 1:-1]
+        return res[mask].abs().mean()
+
+class MassConservation_inVoid(nn.Module):
+    def __init__(self):
+        super(MassConservation_inVoid, self).__init__()
+
+    def forward(self, output, target, input):
+        if output.shape[0] != target.shape[0] or output.shape[2:] != target.shape[2:]:
+            raise ValueError(f"Shape mismatch: {output.shape} vs {target.shape}")
+
+        if output.shape[1] < 3 or target.shape[1] < 3:
+            raise ValueError(f"Shape mismatch: output {output.shape} or target {target.shape} need to have at least 3 channels (z,y,x)")
+
+        if input.shape[1] < 2:
+            raise ValueError("Input must contain at least two channels (geometry, rho).")
+
+        fluid_mask = input[:, 0:1] > 0
         
-        im0 = ax[0].imshow(v_mag, cmap='jet')
-        ax[0].set_title("Velocity Magnitude")
-        plt.colorbar(im0, ax=ax[0])
+        # Mass conservation
+        res = vu.d_dz(3*output[:, 3:4] * output[:, 0:1], fluid_mask)
+        res += vu.d_dy(3*output[:, 3:4] * output[:, 1:2], fluid_mask)
+        res += vu.d_dx(3*output[:, 3:4] * output[:, 2:3], fluid_mask)
+
+        mask = fluid_mask[:, 0, 1:-1, 1:-1, 1:-1]
+        return res[mask].square().mean()
+
+class Stokes_inVoid(nn.Module):
+    def __init__(self, mu=1/3):
+        super(Stokes_inVoid, self).__init__()
+
+        self.mu = mu
+
+    def forward(self, output, target, input):
+
+        if output.shape[0] != target.shape[0] or output.shape[2:] != target.shape[2:]:
+            raise ValueError(f"Shape mismatch: {output.shape} vs {target.shape}")
+
+        if output.shape[1] < 4:
+            raise ValueError("Output must have four channels (z,y,x,p).")
+
+        fluid_mask = input[:, 0:1] > 0
+
         
-        im1 = ax[1].imshow(rho_val, cmap='viridis')
-        ax[1].set_title("Density ($\\rho$)")
-        plt.colorbar(im1, ax=ax[1])
+        # Residual z
+        res = ( - vu.d_dz(output[:, 3:4], fluid_mask) + self.mu *  (
+                                                            vu.d2_dz2(output[:, 0:1], fluid_mask) +
+                                                            vu.d2_dy2(output[:, 0:1], fluid_mask) +
+                                                            vu.d2_dx2(output[:, 0:1], fluid_mask)
+                                                        )
+              ).square()
+
         
-        v_limit = np.max(np.abs(error_val)) * 0.5 # Ajuste de contraste
-        im2 = ax[2].imshow(error_val, cmap='seismic', vmin=-v_limit, vmax=v_limit)
-        ax[2].set_title("$\\nabla \cdot \mathbf{u}$ in void space")
-        plt.colorbar(im2, ax=ax[2])
-        
-        plt.suptitle(f"Physical Consistency Check - Slice {slice_idx}")
-        plt.tight_layout()
-        plt.show()
-        """
-        
-        return out_div[mag[:,0, 1:-1, 1:-1, 1:-1]>1e-16].abs().mean()
+        # Residual y
+        res += ( - vu.d_dy(output[:, 3:4], fluid_mask) + self.mu * (
+                                                            vu.d2_dz2(output[:, 1:2], fluid_mask) +
+                                                            vu.d2_dy2(output[:, 1:2], fluid_mask) +
+                                                            vu.d2_dx2(output[:, 1:2], fluid_mask)
+                                                        )
+               ).square()
+
+
+        # Residual x
+        res += ( -  vu.d_dx(output[:, 3:4], fluid_mask) + self.mu * (
+                                                            vu.d2_dz2(output[:, 2:3], fluid_mask) +
+                                                            vu.d2_dy2(output[:, 2:3], fluid_mask) +
+                                                            vu.d2_dx2(output[:, 2:3], fluid_mask)
+                                                        )
+               ).square()
+
+        return res[fluid_mask[:, 0, 1:-1, 1:-1, 1:-1]].mean()
 
     
-class MassConservation(nn.Module):
-    def _denorm(self, out, inp): return out
-        
-    def __init__(self, fun_denorm=None):
-        super(MassConservation, self).__init__()
-        self.fun_denorm = fun_denorm if fun_denorm is not None else self._denorm
-
-    def forward(self, output, inp):
-        
-        field = self.fun_denorm(output.clone(), inp)
-        
-        # Pressure to Density logic
-        field[:, 3] *= 3.0 
-        
-        # 1. Divergence of velocity:  (dUz/dz + dUy/dy + dUx/dx) * rho
-        mass_cons  = vu.d_dz(field, inp, c=0) + vu.d_dy(field, inp, c=1) + vu.d_dx(field, inp, c=2)
-        mass_cons *= field[:,3, 1:-1, 1:-1, 1:-1]
-        
-        # 2. Advection of density: 
-        mass_cons += field[:,0, 1:-1, 1:-1, 1:-1] * vu.d_dz(field, inp, c=3) # Uz * dP/dz
-        mass_cons += field[:,1, 1:-1, 1:-1, 1:-1] * vu.d_dy(field, inp, c=3) # Uy * dP/dy
-        mass_cons += field[:,2, 1:-1, 1:-1, 1:-1] * vu.d_dx(field, inp, c=3) # Ux * dP/dx
-        
-        
-        """
-        # Plot slice
-        slice_idx   = 60
-        mag         = torch.sqrt(field[0,0]**2 + field[0,1]**2 + field[0,2]**2)[1:-1, 1:-1, slice_idx].cpu().numpy()
-        rho_val     = field[0, 3, :, :, slice_idx].cpu().numpy()
-        error_val   = mass_cons[0, :, :, slice_idx].cpu().numpy() # slice_idx-1 porque mass_cons é menor
-
-        fig, ax = plt.subplots(1, 3, figsize=(15, 5))
-        
-        im0 = ax[0].imshow(mag, cmap='jet')
-        ax[0].set_title("Velocity Magnitude")
-        plt.colorbar(im0, ax=ax[0])
-        
-        im1 = ax[1].imshow(rho_val, cmap='viridis')
-        ax[1].set_title("Density ($\\rho$)")
-        plt.colorbar(im1, ax=ax[1])
-        
-        v_limit = np.max(np.abs(error_val)) * 0.5 # Ajuste de contraste
-        im2 = ax[2].imshow(error_val, cmap='seismic', vmin=-v_limit, vmax=v_limit)
-        ax[2].set_title("$\\rho(\\nabla \\cdot \\mathbf{u}) + \\mathbf{u} \\cdot \\nabla \\rho$")
-        plt.colorbar(im2, ax=ax[2])
-        
-        plt.suptitle(f"Physical Consistency Check - Slice {slice_idx}")
-        plt.tight_layout()
-        plt.show()
-        """
-            
-        return mass_cons[inp[:, 0,  1:-1, 1:-1, 1:-1]>1e-16].abs().mean()
-        
-        
-    
-
-class NavierStokesLoss(nn.Module):
-    def _denorm(self, out, inp): return out
-        
-    def __init__(self, fun_denorm=None, rho=1.0, mu=0.01):
-        super(NavierStokesLoss, self).__init__()
-        self.fun_denorm = fun_denorm if fun_denorm is not None else self._denorm
-        self.rho = rho
-        self.mu  = mu
-
-    def forward(self, output, inp):
-
-        field = self.fun_denorm(output.clone(), inp)
-
-        # Extraindo as velocidades apenas no miolo fluído (B, Z-2, Y-2, X-2)
-        # Note que passamos '0', '1' e '2' explicitamente para o canal, mantendo as 4 dimensões restantes
-        uz_c = field[:, 0, 1:-1, 1:-1, 1:-1]
-        uy_c = field[:, 1, 1:-1, 1:-1, 1:-1]
-        ux_c = field[:, 2, 1:-1, 1:-1, 1:-1]
-        
-        # Z-Momentum
-        loss_mom_z  = self.rho * (uz_c * vu.d_dz(field, inp, c=0) + uy_c * vu.d_dy(field, inp, c=0) + ux_c * vu.d_dx(field, inp, c=0))
-        loss_mom_z += vu.d_dz(field, inp, c=3) # dP/dz 
-        loss_mom_z -= self.mu * (vu.d2_dx2(field, inp, c=0) + vu.d2_dy2(field, inp, c=0) + vu.d2_dz2(field, inp, c=0))
-                     
-        # Y-Momentum
-        loss_mom_y  = self.rho * (uz_c * vu.d_dz(field, inp, c=1) + uy_c * vu.d_dy(field, inp, c=1) + ux_c * vu.d_dx(field, inp, c=1)) 
-        loss_mom_y += vu.d_dy(field, inp, c=3) # dP/dy
-        loss_mom_y -= self.mu * ( vu.d2_dx2(field, inp, c=1) + vu.d2_dy2(field, inp, c=1) + vu.d2_dz2(field, inp, c=1) )
-                     
-        # X-Momentum
-        loss_mom_x  = self.rho * (uz_c * vu.d_dz(field, inp, c=2) + uy_c * vu.d_dy(field, inp, c=2) + ux_c * vu.d_dx(field, inp, c=2))
-        loss_mom_x += vu.d_dx(field, inp, c=3) # dP/dx
-        loss_mom_x -= self.mu * ( vu.d2_dx2(field, inp, c=2) + vu.d2_dy2(field, inp, c=2) + vu.d2_dz2(field, inp, c=2) )
-
-        total_loss = torch.mean(loss_mom_z**2) + torch.mean(loss_mom_y**2) + torch.mean(loss_mom_x**2)
-        
-        """
-        # Plot slice
-        slice_idx   = 60
-        v_mag       = torch.sqrt(field[0,0]**2 + field[0,1]**2 + field[0,2]**2)[1:-1, 1:-1, slice_idx].detach().cpu().numpy()
-        rho_val     = field[0, 3, 1:-1, 1:-1, slice_idx].detach().cpu().numpy()
-        error_val   = loss_mom_z[0, :, :, slice_idx - 1].detach().cpu().numpy() 
-
-        fig, ax = plt.subplots(1, 3, figsize=(15, 5))
-        
-        im0 = ax[0].imshow(v_mag, cmap='jet')
-        ax[0].set_title("Velocity Magnitude")
-        plt.colorbar(im0, ax=ax[0])
-        
-        im1 = ax[1].imshow(rho_val, cmap='viridis')
-        ax[1].set_title("Density ($\\rho$)")
-        plt.colorbar(im1, ax=ax[1])
-        
-        v_limit = np.max(np.abs(error_val)) * 0.5 
-        im2 = ax[2].imshow(error_val, cmap='seismic', vmin=-v_limit, vmax=v_limit)
-        ax[2].set_title("$\\rho (\\mathbf{u} \\cdot \\nabla) u_z + \\frac{\\partial P}{\\partial z} - \\mu \\nabla^2 u_z$")
-        plt.colorbar(im2, ax=ax[2])
-        
-        plt.suptitle(f"Physical Consistency Check - Slice {slice_idx}")
-        plt.tight_layout()
-        plt.show()
-        """
-        
-        return total_loss
-    
-    
-class MSE_Divergent(nn.Module):
-    def __init__(self, div_weight: np.uint = 1):
-        super(MSE_Divergent, self).__init__()
-        self.div    = Divergent()
+class MSE_Velocity(nn.Module):
+    def __init__(self):
+        super(MSE_Velocity, self).__init__()
         self.mse    = nn.MSELoss()
-        self.alpha  = div_weight
         
     def forward(self, output, target):
-        loss =  self.mse(output[:,0], target[:,0])
-        loss += self.mse(output[:,1], target[:,1])
-        loss += self.mse(output[:,2], target[:,2])
-        loss += self.alpha * self.div(output, target)
+
+        loss =  self.mse(output[:,0], target[:,0]) # Ux
+        loss += self.mse(output[:,1], target[:,1]) # Uy
+        loss += self.mse(output[:,2], target[:,2]) # Uz
+
+        return loss
+        
+
+class MSE_Divergent(nn.Module):
+    def __init__(self, div_weight: np.uint = 10):
+        super(MSE_Divergent, self).__init__()
+        self.div    = Divergent_inVoid()
+        self.mse    = MSE_Velocity()
+        self.alpha  = div_weight
+        
+    def forward(self, output, target, input):
+        loss = self.mse(output, target)
+        loss += self.alpha * self.div(output, target, input)
+        return loss
+
+class MSE_Stokes_Divergent(nn.Module):
+    def __init__(self, div_weight: np.uint = 10, stk_weight: np.uint = 1000):
+        super(MSE_Stokes_Divergent, self).__init__()
+        self.div    = Divergent_inVoid()
+        self.stokes = Stokes_inVoid(fun_denorm=vu.tensor_denorm, mu=1/3)
+        self.mse    = MSE_Velocity()
+        self.alpha  = div_weight
+        self.beta   = stk_weight
+        
+    def forward(self, output, target, input):
+        loss  = self.mse(output, target)
+        loss += self.alpha * self.div(output, target, input)
+        loss += self.beta  * self.stokes(output, target, input)
         return loss

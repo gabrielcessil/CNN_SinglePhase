@@ -436,54 +436,6 @@ class Extended_DannyKo(nn.Module):
         final_out_zyx = self.main_model(combined)
         final_out     = self.concat(final_out_zyx, p_out)
         
-        """
-        # ==========================================
-        # SEÇÃO DE PLOT / DEBUG (Agora com 4 colunas)
-        # ==========================================
-        num_channels = final_out.shape[1]
-        x_slice_idx = final_out.shape[4] // 2
-        
-        # Aumentamos para 4 colunas e ajustamos a largura total (figsize de 18 para 24)
-        fig, axes = plt.subplots(num_channels, 4, figsize=(24, 5 * num_channels), squeeze=False)
-        
-        print(f"UNET {num_channels} channels")
-        
-        for c in range(num_channels):
-            img_z_out     = combined[0, c, :, :, x_slice_idx].detach().cpu().float().numpy()
-            add           = addition[0, c, :, :, x_slice_idx].detach().cpu().float().numpy()
-            img_final_out = final_out[0, c, :, :, x_slice_idx].detach().cpu().float().numpy()
-            
-            # --- COLUNA 0: Sub-modelo (Combined) ---
-            im0 = axes[c, 0].imshow(img_z_out, cmap='jet')
-            axes[c, 0].set_title(f"Combined Sub-models - Ch {c}")
-            fig.colorbar(im0, ax=axes[c, 0], fraction=0.046, pad=0.04)
-            
-            # --- COLUNA 1: Adição (Main Model) com Percentis ---
-            add_min, add_max = np.percentile(add, [1, 99])
-            im1 = axes[c, 1].imshow(add, cmap='RdBu_r', vmin=add_min, vmax=add_max)
-            axes[c, 1].set_title(f"Main Model Addition - Ch {c}\nScale: [{add_min:.2e}, {add_max:.2e}]")
-            fig.colorbar(im1, ax=axes[c, 1], fraction=0.046, pad=0.04)
-            
-            # --- COLUNA 2: Saída Final ---
-            im2 = axes[c, 2].imshow(img_final_out, cmap='jet')
-            axes[c, 2].set_title(f"Final Output - Ch {c}")
-            fig.colorbar(im2, ax=axes[c, 2], fraction=0.046, pad=0.04)
-
-            # --- COLUNA 3: HISTOGRAMA DA ADIÇÃO ---
-            axes[c, 3].hist(add.flatten(), bins=50, color='gray', edgecolor='black', alpha=0.7,range=(add_min, add_max))
-            axes[c, 3].axvline(add_min, color='blue', linestyle='dashed', linewidth=1.5, label='1st %')
-            axes[c, 3].axvline(add_max, color='red', linestyle='dashed', linewidth=1.5, label='99th %')
-            axes[c, 3].set_title(f"Addition Histogram - Ch {c}")
-            axes[c, 3].set_xlabel("Residual Value")
-            axes[c, 3].set_ylabel("Frequency")
-            axes[c, 3].legend()
-            
-        plt.tight_layout()
-        plt.savefig('debug.png', dpi=300)
-        
-        plt.close(fig)
-        """
-        
         return final_out
     
     def predict(self, x):
@@ -557,27 +509,7 @@ class Modified_DannyKo(nn.Module):
             dropout=0.001,
             res_num=3,
             bin_input=bin_input)
-
-        self.main_head = nn.Sequential(
-            nn.Conv3d(in_channels=3,
-                      out_channels=3, 
-                      kernel_size=3,
-                      stride=1, 
-                      padding=1),
-
-            nn.Conv3d(in_channels=3,
-                      out_channels=3, 
-                      kernel_size=1,
-                      stride=1, 
-                      padding=0),
-
-            nn.Conv3d(in_channels=3,
-                      out_channels=3, 
-                      kernel_size=1,
-                      stride=1, 
-                      padding=0),
-        )
-    
+        
     # Modified to freeze sub-models
     def train(self, mode=True):
         # 1. Call the standard train method for the main_model
@@ -602,15 +534,19 @@ class Modified_DannyKo(nn.Module):
                             
         combined = self.concat(z_out, y_out, x_out, p_out)
         
-        delta_zyx = self.main_model(combined)
+        delta_zyx = self.main_model(combined) # (C=3) <- (C=4)
         
-        output_corrected = self.concat( z_out + delta_zyx[0:1, :, :,:,:], # Residual sum
-                                        y_out + delta_zyx[1:2, :, :,:,:], # Residual sum
-                                        x_out + delta_zyx[2:3, :, :,:,:], # Residual sum 
+        output_corrected = self.concat( z_out + delta_zyx[:, 0:1,  :,:,:], # Residual sum
+                                        y_out + delta_zyx[:, 1:2,  :,:,:], # Residual sum
+                                        x_out + delta_zyx[:, 2:3,  :,:,:], # Residual sum 
                                         )
-        final_output = self.main_head(output_corrected)
 
-        return self.concat(final_out,p_out)
+        #print(f" {output_corrected[:,0].mean()} = {combined[:,0].mean()} + {delta_zyx[:,0].mean()}")
+        
+        #final_output = self.main_head(output_corrected)
+        #print(f" {final_output[:,0].mean()} <- {output_corrected[:,0].mean()} = {combined[:,0].mean()} + {delta_zyx[:,0].mean()}")
+
+        return self.concat(output_corrected,p_out)
     
     def predict(self, x):
         

@@ -11,6 +11,7 @@ from Utilities import loss_functions as lf
 from Utilities import nn_trainner as nnt
 from Utilities import model_handler as mh
 from Utilities import dataset_reader as dr
+from Utilities import velocity_usage as vu
 from Architectures import Unet
 from Architectures import MSnet
 from Architectures import PINN_Model
@@ -125,14 +126,16 @@ dtype                   = torch.float32
 #######################################################
 
 loss_functions  = {
-    # Optimization Loss Functions:          "Thresholded" = False, to evaluate the outputs 
-    "PI-MSE":                  {"obj":  lf.MSE_Divergent(div_weight=3),              "Thresholded": False},
+    # Optimization Loss Functions:          "Thresholded" = False, to evaluate the outputs; "Reescaled" = True if the loss function receives the input too
+    #"Inc-MSE":                         {"obj":  lf.MSE_Divergent(div_weight=3),              "Thresholded": False,  "Rescaled": True}, #15
+    "IncStokes-MSE":                   {"obj":  lf.MSE_Stokes_Divergent(),                   "Thresholded": False,  "Rescaled": True}, #15
+    
     # Perfomance analysis Loss Functions:   "Thresholded" = True, to evaluate in final prediction mode
-    "Divergent":               {"obj":  lf.Divergent(),                              "Thresholded": True}, 
-    "MSE":                     {"obj":  nn.MSELoss(),                                "Thresholded": True}, 
-    "Bias Error":              {"obj":  lf.Mask_LossFunction(lf.MeanBiasError()),    "Thresholded": True},
-    "Pearson Correlation":     {"obj":  lf.Mask_LossFunction(lf.PearsonCorr()),      "Thresholded": True},
-    "NavierStokesLoss":        {"obj":  lf.NavierStokesLoss(),                       "Thresholded": True}
+    "Divergent":                      {"obj":  lf.Divergent_inVoid(),                       "Thresholded": True,   "Rescaled": True}, 
+    "Stokes":                         {"obj":  lf.Stokes_inVoid(fun_denorm=vu.tensor_denorm),"Thresholded": True,   "Rescaled": True},
+    "MSE":                            {"obj":  lf.MSE_Velocity(),                           "Thresholded": True,   "Rescaled": False}, 
+    "Bias Error (void)":              {"obj":  lf.MeanBiasError_inVoid(),                   "Thresholded": True,   "Rescaled": True},
+    "Pearson Correlation (void)":     {"obj":  lf.PearsonCorr_inVoid(),                     "Thresholded": True,   "Rescaled": True},
 }
 
 
@@ -235,6 +238,21 @@ elif model_name=="danny_zyxp":
     model_full_x_name = "./Trained_Models/NN_Trainning_26_August_2026_06-21PM_Job27380/model_LowerValidationLoss.pth"
     model_full_p_name = "./Trained_Models/NN_Trainning_26_August_2026_03-47PM_Job27377/model_LowerValidationLoss.pth"
     
+    model = Unet.Modified_DannyKo()
+    # Loading pre-trained sub-models
+    model.z_model.load_state_dict(torch.load(model_full_z_name, map_location=torch.device(device_set), weights_only=True))
+    model.x_model.load_state_dict(torch.load(model_full_x_name, map_location=torch.device(device_set), weights_only=True))
+    model.p_model.load_state_dict(torch.load(model_full_p_name, map_location=torch.device(device_set), weights_only=True))
+    
+    # Freeze sub-models
+    nnt.freeze_on_training([model.z_model, model.y_model, model.x_model, model.p_model])
+
+elif model_name=="danny_zyxp_original":
+    
+    model_full_z_name = "./Trained_Models/NN_Trainning_26_August_2026_03-45PM_Job27376/model_LowerValidationLoss.pth"
+    model_full_x_name = "./Trained_Models/NN_Trainning_26_August_2026_06-21PM_Job27380/model_LowerValidationLoss.pth"
+    model_full_p_name = "./Trained_Models/NN_Trainning_26_August_2026_03-47PM_Job27377/model_LowerValidationLoss.pth"
+    
     model = Unet.Extended_DannyKo()
     # Loading pre-trained sub-models
     model.z_model.load_state_dict(torch.load(model_full_z_name, map_location=torch.device(device_set), weights_only=True))
@@ -302,6 +320,7 @@ else:
 # Define input type
 model.bin_input = binary_input
 
+
 # Weights initialization to TRAINABLE model
 if   weight_init is None or weight_init in ('none'):        pass
 elif weight_init.lower() in ('xavier'):           model.main_model.apply(nnt.init_weights_xavier)
@@ -309,10 +328,6 @@ elif weight_init.lower() in ('he'):               model.main_model.apply(nnt.ini
 elif weight_init.lower() in ('zero', 'zeros'):    model.main_model.apply(nnt.init_weights_zeros)
 elif weight_init.lower() in ('normal'):           model.main_model.apply(nnt.init_weights_normal)
 else: raise(f"Weights initialization mode {weight_init} not implemented.")
-
-# Disable bias and erase last layer (no residual)
-model.main_model.apply(nnt.disable_all_biases)
-nn.init.zeros_(model.main_model.main_head.weight)
 
 
 #######################################################
@@ -345,9 +360,9 @@ if num_threads is not None: torch.set_num_threads(num_threads)
 #######################################################
 #************ COMPUTATIONS ***************************#
 #######################################################
-
+print(loss_functions.keys())
 print(f"Starting Train on {device}... \n")
-nnt.partial_train(
+nnt.partial_train_rescale(
     model, 
     train_loader,
     valid_loader,

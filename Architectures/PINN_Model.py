@@ -199,86 +199,13 @@ class MY_PIMODEL(nn.Module):
         
     
         
-        addition = self.concat(w + cw + c2w + cwvup, 
-                               v + cv + c2v + cwvup, 
-                               u + cu + c2u + cwvup, 
-                               p + cp + c2p + cwvup)
+        addition = self.concat(cw + c2w + cwvup, 
+                               cv + c2v + cwvup, 
+                               cu + c2u + cwvup, 
+                               cp + c2p + cwvup)
 
         final_out = combined + addition
         
-        """
-        # ==========================================
-        # SEÇÃO DE PLOT / DEBUG (Agora com 7 colunas)
-        # ==========================================
-        num_channels = final_out.shape[1]
-        x_slice_idx = final_out.shape[4] // 2
-        
-        # Concatenate intermediate terms to align structurally with 'addition' and 'combined'
-        terms_c1 = self.concat(cw, cv, cu, cp)
-        terms_c2 = self.concat(c2w, c2v, c2u, c2p)
-        terms_cwvup = self.concat(cwvup, cwvup, cwvup, cwvup)
-
-        # Aumentamos para 7 colunas e ajustamos a largura total (figsize de 24 para 42)
-        fig, axes = plt.subplots(num_channels, 7, figsize=(42, 5 * num_channels), squeeze=False)
-        
-        print(f"UNET {num_channels} channels")
-        
-        for c in range(num_channels):
-            img_z_out     = combined[0, c, :, :, x_slice_idx].detach().cpu().float().numpy()
-            img_t1        = terms_c1[0, c, :, :, x_slice_idx].detach().cpu().float().numpy()
-            img_t2        = terms_c2[0, c, :, :, x_slice_idx].detach().cpu().float().numpy()
-            img_t3        = terms_cwvup[0, c, :, :, x_slice_idx].detach().cpu().float().numpy()
-            add           = addition[0, c, :, :, x_slice_idx].detach().cpu().float().numpy()
-            img_final_out = final_out[0, c, :, :, x_slice_idx].detach().cpu().float().numpy()
-            
-            # --- COLUNA 0: Sub-modelo (Combined) ---
-            im0 = axes[c, 0].imshow(img_z_out, cmap='jet')
-            axes[c, 0].set_title(f"Combined Sub-models - Ch {c}")
-            fig.colorbar(im0, ax=axes[c, 0], fraction=0.046, pad=0.04)
-            
-            # --- COLUNA 1: Termo de 1ª Derivada (cw, cv, cu, cp) ---
-            t1_min, t1_max = np.percentile(img_t1, [1, 99])
-            im1 = axes[c, 1].imshow(img_t1, cmap='RdBu_r', vmin=t1_min, vmax=t1_max)
-            axes[c, 1].set_title(f"Term 1 (c_X) - Ch {c}\nScale: [{t1_min:.2e}, {t1_max:.2e}]")
-            fig.colorbar(im1, ax=axes[c, 1], fraction=0.046, pad=0.04)
-
-            # --- COLUNA 2: Termo de 2ª Derivada (c2w, c2v, c2u, c2p) ---
-            t2_min, t2_max = np.percentile(img_t2, [1, 99])
-            im2 = axes[c, 2].imshow(img_t2, cmap='RdBu_r', vmin=t2_min, vmax=t2_max)
-            axes[c, 2].set_title(f"Term 2 (c2_X) - Ch {c}\nScale: [{t2_min:.2e}, {t2_max:.2e}]")
-            fig.colorbar(im2, ax=axes[c, 2], fraction=0.046, pad=0.04)
-
-            # --- COLUNA 3: Termo Multivariável (cwvup) ---
-            t3_min, t3_max = np.percentile(img_t3, [1, 99])
-            im3 = axes[c, 3].imshow(img_t3, cmap='RdBu_r', vmin=t3_min, vmax=t3_max)
-            axes[c, 3].set_title(f"Term 3 (cwvup) - Ch {c}\nScale: [{t3_min:.2e}, {t3_max:.2e}]")
-            fig.colorbar(im3, ax=axes[c, 3], fraction=0.046, pad=0.04)
-
-            # --- COLUNA 4: Adição Total (Main Model) ---
-            add_min, add_max = np.percentile(add, [1, 99])
-            im4 = axes[c, 4].imshow(add, cmap='RdBu_r', vmin=add_min, vmax=add_max)
-            axes[c, 4].set_title(f"Main Addition (Sum) - Ch {c}\nScale: [{add_min:.2e}, {add_max:.2e}]")
-            fig.colorbar(im4, ax=axes[c, 4], fraction=0.046, pad=0.04)
-            
-            # --- COLUNA 5: Saída Final ---
-            im5 = axes[c, 5].imshow(img_final_out, cmap='jet')
-            axes[c, 5].set_title(f"Final Output - Ch {c}")
-            fig.colorbar(im5, ax=axes[c, 5], fraction=0.046, pad=0.04)
-
-            # --- COLUNA 6: HISTOGRAMA DA ADIÇÃO ---
-            axes[c, 6].hist(add.flatten(), bins=50, color='gray', edgecolor='black', alpha=0.7,range=(add_min, add_max))
-            axes[c, 6].axvline(add_min, color='blue', linestyle='dashed', linewidth=1.5, label='1st %')
-            axes[c, 6].axvline(add_max, color='red', linestyle='dashed', linewidth=1.5, label='99th %')
-            axes[c, 6].set_title(f"Addition Histogram - Ch {c}")
-            axes[c, 6].set_xlabel("Residual Value")
-            axes[c, 6].set_ylabel("Frequency")
-            axes[c, 6].legend()
-            
-        plt.tight_layout()
-        plt.savefig('debug.png', dpi=300)
-        
-        plt.close(fig)
-        """
         return final_out
     
     def predict(self, x):

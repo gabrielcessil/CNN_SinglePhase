@@ -1,18 +1,20 @@
-import os
 import torch
 import numpy              as np
 import matplotlib.pyplot  as plt
-import tensorflow         as tf
+#import tensorflow         as tf
 from scipy.stats          import gaussian_kde
 from matplotlib.ticker    import LogLocator, LogFormatterSciNotation
 from torch.utils.data     import DataLoader
+from matplotlib.ticker    import ScalarFormatter
+import torch.nn.functional as F
 
-from Architectures.Models import SubModels_Composition
-from Architectures.Unet   import Extended_DannyKo
-from Architectures.PINN_Model import MY_PIMODEL, MY_PIMODEL_2, MY_PIMODEL_3, MY_PIMODEL_4
+from Architectures.Unet   import Extended_DannyKo, Modified_DannyKo
 from Architectures.MSnet  import Extended_JavierSantos
+from Architectures.Models import SubModels_Composition
+from Architectures.PINN_Model import MY_PIMODEL,MY_PIMODEL_2
 
 from Utilities            import dataset_reader as dr
+from Utilities            import nn_trainner as nnt
 
   
 #######################################################
@@ -23,13 +25,14 @@ def print_n_params(model, pytorch=True):
     if pytorch:
         trainable       = sum(p.numel() for p in model.parameters() if p.requires_grad)
         non_trainable   = sum(p.numel() for p in model.parameters() if not p.requires_grad)
+
     else:
         trainable       = sum(tf.keras.backend.count_params(w) for w in model.trainable_weights)
         non_trainable   = sum(tf.keras.backend.count_params(w) for w in model.non_trainable_weights)
 
-    print("Trainable params:      ", trainable)
+    print("Trainable params:     ", trainable)
     print("Non-trainable params: ", non_trainable)
-    print("Total params:          ", trainable + non_trainable)
+    print("Total params:         ", trainable + non_trainable)
 
 def get_masked_slices(inp, tar, slice_idx, axis='front'):
     """Extracts and masks 2D slices from 3D volumes based on orientation."""
@@ -38,20 +41,39 @@ def get_masked_slices(inp, tar, slice_idx, axis='front'):
         i_slc = inp[slice_idx, :, :].cpu().numpy()
         t_slc = tar[slice_idx, :, :].cpu().numpy()
     elif axis == 'side':
-        # XZ Plane (slice along Y)
+        # YZ Plane (slice along Y)
         i_slc = inp[:, :, slice_idx].cpu().numpy()
         t_slc = tar[:, :, slice_idx].cpu().numpy()
     
     mask = (i_slc == 0)
     return np.ma.array(t_slc, mask=mask)
 
+def apply_scientific_colorbar(cbar, orientation='horizontal'):
+    """Force scientific notation on colorbar ticks."""
 
+    formatter = ScalarFormatter(useMathText=True)
+    formatter.set_scientific(True)
+    formatter.set_powerlimits((0, 0))
+
+    # Set formatter through the Colorbar object itself
+    cbar.formatter = formatter
+
+    # Update ticks after assigning the formatter
+    cbar.update_ticks()
+
+    # Ensure scientific notation offset is visible
+    if orientation == 'horizontal':
+        cbar.ax.xaxis.get_offset_text().set_visible(True)
+    else:
+        cbar.ax.yaxis.get_offset_text().set_visible(True)
+  
 #######################################################
-#************ COMPARISONS (MAGNITUDE):     ***********#
+#************ COMPARISONS:                 ***********#
 ####################################################### 
 
-def Plot_Front_Comparison(models, datapath, sample_idx=0, slice_idx=60, save_mode=False, save_tag=""):
-    """Saves Target and Models Magnitude to 'Plot_Front_Comparison/' folder."""
+import os
+def Plot_Front_Comparison(models, datapath, component, sample_idx=0, slice_idx=60, save_mode=False, save_tag=""):
+    """Saves Target and Models to 'Plot_Front_Comparison/' folder."""
     
     dataset    = dr.LazyDatasetTorch(h5_path=datapath, 
                                     list_ids=None, 
@@ -61,366 +83,599 @@ def Plot_Front_Comparison(models, datapath, sample_idx=0, slice_idx=60, save_mod
     inp, tar    = dataset[sample_idx]
     inp, tar    = inp.unsqueeze(0).to(dtype=torch.float32), tar.unsqueeze(0).to(dtype=torch.float32)
     
-    # Prepare target to plot (Magnitude)
-    tar_sq          = tar.squeeze(0)    
-    tar_mag         = torch.sqrt(tar_sq[0]**2 + tar_sq[1]**2 + tar_sq[2]**2)
-    tar_mag_masked  = get_masked_slices(inp.squeeze(0).squeeze(0), tar_mag, slice_idx, axis='front') 
+    # Prepare target to plot
+    tar_z           = tar.squeeze(0)    # Remove batch dim,
+    if component>3:
+        tar_z        = (tar_z[0]**2 +tar_z[1]**2 +tar_z[2]**2).sqrt()
+    else:
+        tar_z         = tar_z[component]  # Get component channel: z=0, y=1, x=2, p=3
+    tar_z_masked    = get_masked_slices(inp.squeeze(0).squeeze(0), tar_z, slice_idx, axis='front') # Put zeros on solid
     
-    vmin, vmax      = np.percentile(tar_mag_masked.compressed(), [1, 99])
+    # Prepare color range
+    vmin, vmax      = np.percentile(tar_z_masked.compressed(), [1, 99])
     
     folder = "./Plots/Plot_Front_Comparison"
     if save_mode and not os.path.exists(folder): os.makedirs(folder)
 
     if save_mode:
+        # Save Target
         plt.figure(figsize=(6, 6))
-        plt.imshow(tar_mag_masked, cmap='plasma', vmin=vmin, vmax=vmax)
-        plt.title("Target Magnitude (Front)")
+        plt.imshow(tar_z_masked, cmap='plasma', vmin=vmin, vmax=vmax)
         plt.axis('off')
         plt.colorbar(orientation='horizontal', fraction=0.046, pad=0.04)
         plt.savefig(f"{folder}/{save_tag}_{sample_idx}_Target.png", dpi=300, bbox_inches='tight')
         plt.close()
     else:
         num_plots = len(models) + 1
+        # Increased height from 5 to 6 to fit horizontal colorbars nicely
         fig, axes = plt.subplots(1, num_plots, figsize=(5 * num_plots, 6), constrained_layout=True)
-        im0 = axes[0].imshow(tar_mag_masked, cmap='plasma', vmin=vmin, vmax=vmax)
-        axes[0].set_title("Target Magnitude (Front)")
+        im0 = axes[0].imshow(tar_z_masked, cmap='plasma', vmin=vmin, vmax=vmax)
+        axes[0].set_title("Target (Front View)")
         axes[0].axis('off')
         plt.colorbar(im0, ax=axes[0], orientation='horizontal', fraction=0.046, pad=0.04)
 
     for i, (name, model) in enumerate(models.items(), 1):
+
+        model_device = next(model.parameters()).device
+        inp = inp.to(device=model_device, dtype=torch.float32)
+        
         with torch.no_grad():
             out = model.predict(inp) if hasattr(model, 'predict') else model(inp)
             
-        out_sq      = out.squeeze(0)
-        out_mag     = torch.sqrt(out_sq[0]**2 + out_sq[1]**2 + out_sq[2]**2)
-        o_mag_masked= get_masked_slices(inp.squeeze(0).squeeze(0), out_mag, slice_idx, axis='front') 
-        
-        vmin, vmax  = np.percentile(o_mag_masked.compressed(), [1, 99])
-        
+        out_z       = out.squeeze(0)          # Remove batch dim
+        if component>3:
+            out_z        = (out_z[0]**2 +out_z[1]**2 +out_z[2]**2).sqrt()
+        else:
+            out_z         = out_z[component]  # Get component channel: z=0, y=1, x=2, p=3
+            
+        o_z_masked  = get_masked_slices(inp.squeeze(0).squeeze(0), out_z, slice_idx, axis='front') # Put zeros on solid
+        vmin, vmax      = np.percentile(o_z_masked.compressed(), [1, 99])
         if save_mode:
             plt.figure(figsize=(6, 6))
-            plt.imshow(o_mag_masked, cmap='plasma', vmin=vmin, vmax=vmax)
-            plt.title(f"{name} Magnitude (Front)")
+            plt.imshow(o_z_masked, cmap='plasma', vmin=vmin, vmax=vmax)
             plt.axis('off')
             plt.colorbar(orientation='horizontal', fraction=0.046, pad=0.04)
             plt.savefig(f"{folder}/{save_tag}_{sample_idx}_{name.replace(' ', '_')}.png", dpi=300, bbox_inches='tight')
             plt.close()
         else:
-            im = axes[i].imshow(o_mag_masked, cmap='plasma', vmin=vmin, vmax=vmax)
-            axes[i].set_title(f"{name} Mag (Front)")
+            vmin, vmax      = np.percentile(o_z_masked.compressed(), [1, 99])
+            im = axes[i].imshow(o_z_masked, cmap='plasma', vmin=vmin, vmax=vmax)
+            axes[i].set_title(f"{name} (Front)")
             axes[i].axis('off')
             plt.colorbar(im, ax=axes[i], orientation='horizontal', fraction=0.046, pad=0.04)
             
     if not save_mode: plt.show()
 
 
-def Plot_Side_Comparison(models, datapath, sample_idx=0, slice_idx=60, save_mode=False, save_tag=""):
-    """Saves Target and Models Magnitude to 'Plot_Side_Comparison/' folder."""
+def Plot_Side_Comparison(models, datapath, component, sample_idx=0, slice_idx=60, save_mode=False, save_tag=""):
+    """Saves Target and Models to 'Plot_Side_Comparison/' folder."""
     
     dataset    = dr.LazyDatasetTorch(h5_path=datapath, 
                                     list_ids=None, 
                                     x_dtype=torch.float32,
                                     y_dtype=torch.float32)
     
-    inp, tar    = dataset[sample_idx]
-    inp, tar    = inp.unsqueeze(0).to(dtype=torch.float32), tar.unsqueeze(0).to(dtype=torch.float32)
+    inp, tar    = dataset[sample_idx] # Shape (C,Z,Y,X)
+    inp, tar    = inp.unsqueeze(0).to(dtype=torch.float32), tar.unsqueeze(0).to(dtype=torch.float32) # Add channel for prediction
     
-    tar_sq          = tar.squeeze(0)   
-    tar_mag         = torch.sqrt(tar_sq[0]**2 + tar_sq[1]**2 + tar_sq[2]**2)
-    tar_mag_masked  = get_masked_slices(inp.squeeze(0).squeeze(0), tar_mag, slice_idx, axis='side') 
+    # Prepare target to plot
+    tar_z         = tar.squeeze(0)    # Remove batch dim,
+    if component>3:
+        tar_z        = (tar_z[0]**2 +tar_z[1]**2 +tar_z[2]**2).sqrt()
+    else:
+        tar_z         = tar_z[component]  # Get component channel: z=0, y=1, x=2, p=3
+        
+    tar_z_masked    = get_masked_slices(inp.squeeze(0).squeeze(0), tar_z, slice_idx, axis='side') # Put zeros on solid
     
-    vmin, vmax      = np.percentile(tar_mag_masked.compressed(), [1, 99])
-    
+    # Prepare color range
+    vmin, vmax      = tar_z_masked.mean()-tar_z_masked.std()*3, tar_z_masked.mean()+tar_z_masked.std()*3
+    vmin, vmax      = max(vmin, tar_z_masked.min()), min(vmax, tar_z_masked.max())
+    vmin, vmax      = round(vmin,3), round(vmax,3)
     folder = "./Plots/Plot_Side_Comparison"
     if save_mode and not os.path.exists(folder): os.makedirs(folder)
 
     if save_mode:
+        # Save Target
         plt.figure(figsize=(6, 6))
-        plt.imshow(tar_mag_masked, cmap='plasma', vmin=vmin, vmax=vmax)
-        plt.title("Target Magnitude (Side)")
+        im_t = plt.imshow(tar_z_masked, cmap='plasma', vmin=vmin, vmax=vmax)
         plt.axis('off')
-        plt.colorbar(orientation='horizontal', fraction=0.046, pad=0.04)
+        cbar_t = plt.colorbar(im_t, orientation='horizontal', fraction=0.046, pad=0.04)
+        cbar_t.set_ticks(np.linspace(vmin, vmax, 5))
+        apply_scientific_colorbar(cbar_t)
         plt.savefig(f"{folder}/{save_tag}_{sample_idx}_Target.png", dpi=300, bbox_inches='tight')
         plt.close()
     else:
         num_plots = len(models) + 1
+        # Increased height from 5 to 6
         fig, axes = plt.subplots(1, num_plots, figsize=(5 * num_plots, 6), constrained_layout=True)
-        im0 = axes[0].imshow(tar_mag_masked, cmap='plasma', vmin=vmin, vmax=vmax)
+        im0 = axes[0].imshow(tar_z_masked, cmap='plasma', vmin=vmin, vmax=vmax)
         axes[0].axis('off')
-        axes[0].set_title("Target Magnitude (Side)")
-        plt.colorbar(im0, ax=axes[0], orientation='horizontal', fraction=0.046, pad=0.04)
+        axes[0].set_title("Target (Side)")
+        cbar0 = plt.colorbar(im0, ax=axes[0], orientation='horizontal', fraction=0.046, pad=0.04)
+        cbar0.set_ticks(np.linspace(vmin, vmax, 5))
+        apply_scientific_colorbar(cbar0)
 
     for i, (name, model) in enumerate(models.items(), 1):
+
+        model_device = next(model.parameters()).device
+        inp = inp.to(device=model_device, dtype=torch.float32)
+    
         with torch.no_grad():
             out = model.predict(inp) if hasattr(model, 'predict') else model(inp)
         
-        out_sq      = out.squeeze(0)
-        out_mag     = torch.sqrt(out_sq[0]**2 + out_sq[1]**2 + out_sq[2]**2)
-        o_mag_masked= get_masked_slices(inp.squeeze(0).squeeze(0), out_mag, slice_idx, axis='side')
+        out_z       = out.squeeze(0)
+
+        if component>3:
+            out_z        = (out_z[0]**2 +out_z[1]**2 +out_z[2]**2).sqrt()
+        else:
+            out_z         = out_z[component]  # Get component channel: z=0, y=1, x=2, p=3
         
-        vmin, vmax  = np.percentile(o_mag_masked.compressed(), [1, 99])
+        o_z_masked  = get_masked_slices(inp.squeeze(0).squeeze(0), out_z, slice_idx, axis='side') # Put zeros on solid
+        vmin, vmax  = o_z_masked.mean()-o_z_masked.std()*3, o_z_masked.mean()+o_z_masked.std()*3
+        vmin, vmax  = max(vmin, o_z_masked.min()), min(vmax, o_z_masked.max())
+        vmin, vmax  = round(vmin,3), round(vmax,3)
         
         if save_mode:
             plt.figure(figsize=(6, 6))
-            plt.imshow(o_mag_masked, cmap='plasma', vmin=vmin, vmax=vmax)
-            plt.title(f"{name} Magnitude (Side)")
+            im_m = plt.imshow(o_z_masked, cmap='plasma', vmin=vmin, vmax=vmax)
             plt.axis('off')
-            plt.colorbar(orientation='horizontal', fraction=0.046, pad=0.04)
+            cbar_m = plt.colorbar(im_m, orientation='horizontal', fraction=0.046, pad=0.04)
+            cbar_m.set_ticks(np.linspace(vmin, vmax, 5))
+            apply_scientific_colorbar(cbar_m)
             plt.savefig(f"{folder}/{save_tag}_{sample_idx}_{name.replace(' ', '_')}.png", dpi=300, bbox_inches='tight')
             plt.close()
         else:
-            im = axes[i].imshow(o_mag_masked, cmap='plasma', vmin=vmin, vmax=vmax)
-            axes[i].set_title(f"{name} Mag (Side)")
+            im = axes[i].imshow(o_z_masked, cmap='plasma', vmin=vmin, vmax=vmax)
+            axes[i].set_title(f"{name} (Side)")
             axes[i].axis('off')
-            plt.colorbar(im, ax=axes[i], orientation='horizontal', fraction=0.046, pad=0.04)
+            cbar = plt.colorbar(im, ax=axes[i], orientation='horizontal', fraction=0.046, pad=0.04)
+            cbar.set_ticks(np.linspace(vmin, vmax, 5))
+            apply_scientific_colorbar(cbar)
             
     if not save_mode: plt.show()
 
+def _shared_symmetric_limits(masked_arrays, percentile=99.0):
+    vals = [arr.compressed() for arr in masked_arrays if arr.compressed().size > 0]
+    if not vals:
+        return -1e-6, 1e-6
+    pooled = np.concatenate(vals)
+    limit = float(np.percentile(np.abs(pooled), percentile))
+    if limit == 0.0:
+        limit = 1e-6
+    return -limit, limit
 
-def Plot_Error_Comparison(models, datapath, sample_idx=0, slice_idx=60, axis='front', save_mode=False, save_tag=""):
-    """Saves Absolute Error maps of the Magnitude to folder."""
-    
-    dataset    = dr.LazyDatasetTorch(h5_path=datapath, 
-                                    list_ids=None, 
-                                    x_dtype=torch.float32,
-                                    y_dtype=torch.float32)
-    
-    inp, tar    = dataset[sample_idx]
-    inp, tar    = inp.unsqueeze(0).to(dtype=torch.float32), tar.unsqueeze(0).to(dtype=torch.float32)
-    
-    tar_sq          = tar.squeeze(0)
-    tar_mag         = torch.sqrt(tar_sq[0]**2 + tar_sq[1]**2 + tar_sq[2]**2)
-    tar_mag_masked  = get_masked_slices(inp.squeeze(0).squeeze(0), tar_mag, slice_idx, axis=axis) 
-    
-    folder = f"./Plots/Plot_Error_Comparison_{axis}"
-    if save_mode and not os.path.exists(folder): os.makedirs(folder)
 
-    if not save_mode:
-        fig, axes = plt.subplots(1, len(models), figsize=(5 * len(models), 5), constrained_layout=True)
+def _shared_mean_std_limits(masked_arrays, std_mult=3.0, decimals=3):
+    vals = [arr.compressed() for arr in masked_arrays if arr.compressed().size > 0]
+    if not vals:
+        return 0.0, 1e-6
+    pooled = np.concatenate(vals)
+    mean = float(pooled.mean())
+    std = float(pooled.std())
+    vmin = max(mean - std_mult * std, float(pooled.min()))
+    vmax = min(mean + std_mult * std, float(pooled.max()))
+    vmin, vmax = round(vmin, decimals), round(vmax, decimals)
+    if vmin == vmax:
+        eps = max(abs(vmin) * 1e-3, 1e-6)
+        vmax = vmin + eps
+    return vmin, vmax
 
-    for i, (name, model) in enumerate(models.items()):
+
+def Plot_Side_Error(models, datapath, component, sample_idx=0, slice_idx=60, save_mode=False, save_tag=""):
+    dataset = dr.LazyDatasetTorch(
+        h5_path=datapath,
+        list_ids=None,
+        x_dtype=torch.float32,
+        y_dtype=torch.float32,
+    )
+
+    inp, tar = dataset[sample_idx]
+    inp, tar = inp.unsqueeze(0).to(dtype=torch.float32), tar.unsqueeze(0).to(dtype=torch.float32)
+
+    tar_z = tar.squeeze(0)
+    if component > 3:
+        tar_z = (tar_z[0] ** 2 + tar_z[1] ** 2 + tar_z[2] ** 2).sqrt()
+    else:
+        tar_z = tar_z[component]
+
+    folder = "./Plots/Plot_Side_Error"
+    if save_mode and not os.path.exists(folder):
+        os.makedirs(folder)
+
+    model_slices = []
+    for name, model in models.items():
+        model_device = next(model.parameters()).device
+        inp_dev = inp.to(device=model_device, dtype=torch.float32)
+
         with torch.no_grad():
-            out = model.predict(inp) if hasattr(model, 'predict') else model(inp)
-            
-        out_sq        = out.squeeze(0)
-        out_mag       = torch.sqrt(out_sq[0]**2 + out_sq[1]**2 + out_sq[2]**2)
-        o_mag_masked  = get_masked_slices(inp.squeeze(0).squeeze(0), out_mag, slice_idx, axis=axis) 
-        
-        error_map = np.abs(tar_mag_masked - o_mag_masked)
+            out = model.predict(inp_dev) if hasattr(model, "predict") else model(inp_dev)
 
-        if save_mode:
-            plt.figure(figsize=(6, 6))
-            plt.imshow(error_map, cmap='Reds')
-            plt.title(f"{name} Mag Error ({axis})")
-            plt.axis('off')
-            plt.colorbar(fraction=0.046, pad=0.04)
-            plt.savefig(f"{folder}/{save_tag}_{sample_idx}_{name.replace(' ', '_')}.png", dpi=300, bbox_inches='tight')
-            plt.close()
+        out_z = out.squeeze(0).cpu()
+        if component > 3:
+            out_z = (out_z[0] ** 2 + out_z[1] ** 2 + out_z[2] ** 2).sqrt()
         else:
-            im = axes[i].imshow(error_map, cmap='Reds')
-            axes[i].set_title(f"{name} Error")
-            axes[i].axis('off')
-            plt.colorbar(im, ax=axes[i], fraction=0.046, pad=0.04)
-    if not save_mode: plt.show()
+            out_z = out_z[component]
+
+        denom = out_z.abs().mean()
+        e = (out_z - tar_z) / (denom if denom > 0 else 1.0)
+        e_masked = get_masked_slices(inp.squeeze(0).squeeze(0).cpu(), e, slice_idx, axis="side")
+        model_slices.append((name, e_masked))
+
+    # Single shared scale across all models
+    vmin, vmax = _shared_symmetric_limits([m for _, m in model_slices], percentile=99.0)
+
+    if save_mode:
+        for name, e_masked in model_slices:
+            plt.figure(figsize=(6, 6))
+            plt.imshow(e_masked, cmap="coolwarm", vmin=vmin, vmax=vmax)
+            plt.axis("off")
+            plt.colorbar(orientation="horizontal", fraction=0.046, pad=0.04)
+            plt.savefig(
+                f"{folder}/{save_tag}_{sample_idx}_{name.replace(' ', '_')}_error.png",
+                dpi=300,
+                bbox_inches="tight",
+            )
+            plt.close()
+    else:
+        num_plots = len(model_slices)
+        fig, axes = plt.subplots(1, num_plots, figsize=(5 * num_plots, 6), constrained_layout=True)
+        if num_plots == 1:
+            axes = [axes]
+        for ax, (name, e_masked) in zip(axes, model_slices):
+            im = ax.imshow(e_masked, cmap="coolwarm", vmin=vmin, vmax=vmax)
+            ax.set_title(f"{name} (Error)")
+            ax.axis("off")
+            plt.colorbar(im, ax=ax, orientation="horizontal", fraction=0.046, pad=0.04)
+        plt.show()
 
 
-#######################################################
-#************ DIVERGENCE:                  ***********#
-####################################################### 
+def Plot_Side_Divergence(models, datapath, sample_idx=0, slice_idx=60, save_mode=False, save_tag=""):
+    """Saves Target and Models divergence to 'Plot_Side_Divergence/' folder."""
+    dataset = dr.LazyDatasetTorch(
+        h5_path=datapath,
+        list_ids=None,
+        x_dtype=torch.float32,
+        y_dtype=torch.float32,
+    )
 
-def Plot_Divergence_Comparison(models, datapath, sample_idx=0, slice_idx=60, axis='side', save_mode=False, save_tag=""):
-    """Computes and plots the divergence of the velocity field."""
-    
-    dataset    = dr.LazyDatasetTorch(h5_path=datapath, 
-                                    list_ids=None, 
-                                    x_dtype=torch.float32,
-                                    y_dtype=torch.float32)
-    
-    inp, tar    = dataset[sample_idx]
-    inp, tar    = inp.unsqueeze(0).to(dtype=torch.float32), tar.unsqueeze(0).to(dtype=torch.float32)
-    
-    tar_sq = tar.squeeze(0) 
-    
-    # 1. Create a 3D mask for the entire void space
-    # Assuming solid is 0 and void is != 0 in the input geometry
-    void_mask_3d = (inp.squeeze(0).squeeze(0) != 0)
-    
-    # Divergence: dUz/dz + dUy/dy + dUx/dx
-    # dim=0 is Z, dim=1 is Y, dim=2 is X
-    dUz_dz = torch.gradient(tar_sq[0], dim=0)[0]
-    dUy_dy = torch.gradient(tar_sq[1], dim=1)[0]
-    dUx_dx = torch.gradient(tar_sq[2], dim=2)[0]
-    tar_div = dUz_dz + dUy_dy + dUx_dx
-    
-    # 2. Compute Mean Absolute Divergence over the entire 3D void space
-    tar_mean_abs_div = tar_div[void_mask_3d].abs().mean().item()
-    
-    tar_div_masked = get_masked_slices(inp.squeeze(0).squeeze(0), tar_div, slice_idx, axis=axis) 
-    
-    # Symmetric color range around 0 for divergence
-    vmax = np.percentile(np.abs(tar_div_masked.compressed()), 99)
-    vmin = -vmax
-    
-    folder = f"./Plots/Plot_Divergence_Comparison_{axis}"
-    if save_mode and not os.path.exists(folder): os.makedirs(folder)
+    inp, tar = dataset[sample_idx]
+    inp, tar = inp.unsqueeze(0).to(dtype=torch.float32), tar.unsqueeze(0).to(dtype=torch.float32)
+
+    tar_z = tar.squeeze(0)
+    tar_div = (
+        (tar_z[0, 2:, 1:-1, 1:-1] - tar_z[0, :-2, 1:-1, 1:-1]) / 2.0
+        + (tar_z[1, 1:-1, 2:, 1:-1] - tar_z[1, 1:-1, :-2, 1:-1]) / 2.0
+        + (tar_z[2, 1:-1, 1:-1, 2:] - tar_z[2, 1:-1, 1:-1, :-2]) / 2.0
+    )
+    tar_div = F.pad(tar_div, (1, 1, 1, 1, 1, 1), mode="constant", value=0.0)
+    tar_z_masked = get_masked_slices(inp.squeeze(0).squeeze(0), tar_div, slice_idx, axis="side")
+
+    t_vmin, t_vmax = _shared_mean_std_limits([tar_z_masked], std_mult=3.0, decimals=3)
+
+    folder = "./Plots/Plot_Side_Divergence"
+    if save_mode and not os.path.exists(folder):
+        os.makedirs(folder)
+
+    model_slices = []
+    for name, model in models.items():
+        model_device = next(model.parameters()).device
+        inp_dev = inp.to(device=model_device, dtype=torch.float32)
+
+        with torch.no_grad():
+            out = model.predict(inp_dev) if hasattr(model, "predict") else model(inp_dev)
+
+        out_z = out.squeeze(0).cpu()
+        out_div = (
+            (out_z[0, 2:, 1:-1, 1:-1] - out_z[0, :-2, 1:-1, 1:-1]) / 2.0
+            + (out_z[1, 1:-1, 2:, 1:-1] - out_z[1, 1:-1, :-2, 1:-1]) / 2.0
+            + (out_z[2, 1:-1, 1:-1, 2:] - out_z[2, 1:-1, 1:-1, :-2]) / 2.0
+        )
+        out_div = F.pad(out_div, (1, 1, 1, 1, 1, 1), mode="constant", value=0.0)
+        o_z_masked = get_masked_slices(inp.squeeze(0).squeeze(0).cpu(), out_div, slice_idx, axis="side")
+        model_slices.append((name, o_z_masked))
+
+    # Single shared scale across all models
+    m_vmin, m_vmax = _shared_mean_std_limits([m for _, m in model_slices], std_mult=3.0, decimals=3)
 
     if save_mode:
         plt.figure(figsize=(6, 6))
-        ax = plt.gca()
-        plt.imshow(tar_div_masked, cmap='coolwarm', vmin=vmin, vmax=vmax)
-        plt.title(f"Target Divergence ({axis})")
-        plt.axis('off')
-        
-        # Add annotation box
-        ax.text(0.05, 0.95, f'Mean |∇·U|:\n{tar_mean_abs_div:.2e}', transform=ax.transAxes,
-                fontsize=11, verticalalignment='top', bbox=dict(boxstyle='round', facecolor='white', alpha=0.85))
-                
-        plt.colorbar(orientation='horizontal', fraction=0.046, pad=0.04)
-        plt.savefig(f"{folder}/{save_tag}_{sample_idx}_Target.png", dpi=300, bbox_inches='tight')
+        im_t = plt.imshow(tar_z_masked, cmap="coolwarm", vmin=t_vmin, vmax=t_vmax)
+        plt.axis("off")
+        cbar_t = plt.colorbar(im_t, orientation="horizontal", fraction=0.046, pad=0.04)
+        cbar_t.set_ticks(np.linspace(t_vmin, t_vmax, 5))
+        apply_scientific_colorbar(cbar_t)
+        plt.savefig(f"{folder}/{save_tag}_{sample_idx}_Target.png", dpi=300, bbox_inches="tight")
         plt.close()
-    else:
-        num_plots = len(models) + 1
-        fig, axes = plt.subplots(1, num_plots, figsize=(5 * num_plots, 6), constrained_layout=True)
-        im0 = axes[0].imshow(tar_div_masked, cmap='coolwarm', vmin=vmin, vmax=vmax)
-        axes[0].axis('off')
-        axes[0].set_title(f"Target Div ({axis})")
-        
-        axes[0].text(0.05, 0.95, f'Mean |∇·U|:\n{tar_mean_abs_div:.2e}', transform=axes[0].transAxes,
-                     fontsize=10, verticalalignment='top', bbox=dict(boxstyle='round', facecolor='white', alpha=0.85))
-                     
-        plt.colorbar(im0, ax=axes[0], orientation='horizontal', fraction=0.046, pad=0.04)
 
-    for i, (name, model) in enumerate(models.items(), 1):
-        with torch.no_grad():
-            out = model.predict(inp) if hasattr(model, 'predict') else model(inp)
-        
-        out_sq = out.squeeze(0)
-        dUz_dz = torch.gradient(out_sq[0], dim=0)[0]
-        dUy_dy = torch.gradient(out_sq[1], dim=1)[0]
-        dUx_dx = torch.gradient(out_sq[2], dim=2)[0]
-        out_div = dUz_dz + dUy_dy + dUx_dx
-        
-        # 3. Compute Mean Absolute Divergence for the prediction
-        out_mean_abs_div = out_div[void_mask_3d].abs().mean().item()
-        
-        o_div_masked = get_masked_slices(inp.squeeze(0).squeeze(0), out_div, slice_idx, axis=axis)
-        
-        # Calculate dynamic bounds per-plot to view numerical noise, or fix to target bounds
-        c_vmax = np.percentile(np.abs(o_div_masked.compressed()), 99)
-        c_vmin = -c_vmax
-
-        if save_mode:
+        for name, o_z_masked in model_slices:
             plt.figure(figsize=(6, 6))
-            ax = plt.gca()
-            plt.imshow(o_div_masked, cmap='coolwarm', vmin=c_vmin, vmax=c_vmax)
-            plt.title(f"{name} Divergence ({axis})")
-            plt.axis('off')
-            
-            # Add annotation box
-            ax.text(0.05, 0.95, f'Mean |∇·U|:\n{out_mean_abs_div:.2e}', transform=ax.transAxes,
-                    fontsize=11, verticalalignment='top', bbox=dict(boxstyle='round', facecolor='white', alpha=0.85))
-                    
-            plt.colorbar(orientation='horizontal', fraction=0.046, pad=0.04)
-            plt.savefig(f"{folder}/{save_tag}_{sample_idx}_{name.replace(' ', '_')}.png", dpi=300, bbox_inches='tight')
+            im_m = plt.imshow(o_z_masked, cmap="coolwarm", vmin=m_vmin, vmax=m_vmax)
+            plt.axis("off")
+            cbar_m = plt.colorbar(im_m, orientation="horizontal", fraction=0.046, pad=0.04)
+            cbar_m.set_ticks(np.linspace(m_vmin, m_vmax, 5))
+            apply_scientific_colorbar(cbar_m)
+            plt.savefig(f"{folder}/{save_tag}_{sample_idx}_{name.replace(' ', '_')}.png", dpi=300, bbox_inches="tight")
             plt.close()
-        else:
-            im = axes[i].imshow(o_div_masked, cmap='coolwarm', vmin=c_vmin, vmax=c_vmax)
-            axes[i].set_title(f"{name} Div ({axis})")
-            axes[i].axis('off')
-            
-            axes[i].text(0.05, 0.95, f'Mean |∇·U|:\n{out_mean_abs_div:.2e}', transform=axes[i].transAxes,
-                         fontsize=10, verticalalignment='top', bbox=dict(boxstyle='round', facecolor='white', alpha=0.85))
-                         
-            plt.colorbar(im, ax=axes[i], orientation='horizontal', fraction=0.046, pad=0.04)
-            
-    if not save_mode: plt.show()
+    else:
+        num_plots = len(model_slices) + 1
+        fig, axes = plt.subplots(1, num_plots, figsize=(5 * num_plots, 6), constrained_layout=True)
+        im0 = axes[0].imshow(tar_z_masked, cmap="coolwarm", vmin=t_vmin, vmax=t_vmax)
+        axes[0].axis("off")
+        axes[0].set_title("Target (Div)")
+        cbar0 = plt.colorbar(im0, ax=axes[0], orientation="horizontal", fraction=0.046, pad=0.04)
+        cbar0.set_ticks(np.linspace(t_vmin, t_vmax, 5))
+        apply_scientific_colorbar(cbar0)
+
+        for ax, (name, o_z_masked) in zip(axes[1:], model_slices):
+            im = ax.imshow(o_z_masked, cmap="coolwarm", vmin=m_vmin, vmax=m_vmax)
+            ax.set_title(f"{name} (Div)")
+            ax.axis("off")
+            cbar = plt.colorbar(im, ax=ax, orientation="horizontal", fraction=0.046, pad=0.04)
+            cbar.set_ticks(np.linspace(m_vmin, m_vmax, 5))
+            apply_scientific_colorbar(cbar)
+        plt.show()
 
 
+def Plot_Side_Stokes(models, datapath, mu=0.333333, sample_idx=0, slice_idx=60, save_mode=False, save_tag=""):
+    """Saves Target and Models stokes residual to 'Plot_Side_Stokes/' folder."""
+    dataset = dr.LazyDatasetTorch(
+        h5_path=datapath,
+        list_ids=None,
+        x_dtype=torch.float32,
+        y_dtype=torch.float32,
+    )
+
+    inp, tar = dataset[sample_idx]
+    inp, tar = inp.unsqueeze(0).to(dtype=torch.float32), tar.unsqueeze(0).to(dtype=torch.float32)
+
+    def _stokes_res(field):
+        res_z = (field[3, 2:, 1:-1, 1:-1] - field[3, :-2, 1:-1, 1:-1]) / 2.0 - mu * (
+            field[0, 2:, 1:-1, 1:-1] - 2.0 * field[0, 1:-1, 1:-1, 1:-1] + field[0, :-2, 1:-1, 1:-1]
+            + field[0, 1:-1, 2:, 1:-1] - 2.0 * field[0, 1:-1, 1:-1, 1:-1] + field[0, 1:-1, :-2, 1:-1]
+            + field[0, 1:-1, 1:-1, 2:] - 2.0 * field[0, 1:-1, 1:-1, 1:-1] + field[0, 1:-1, 1:-1, :-2]
+        )
+        res_y = (field[3, 1:-1, 2:, 1:-1] - field[3, 1:-1, :-2, 1:-1]) / 2.0 - mu * (
+            field[1, 2:, 1:-1, 1:-1] - 2.0 * field[1, 1:-1, 1:-1, 1:-1] + field[1, :-2, 1:-1, 1:-1]
+            + field[1, 1:-1, 2:, 1:-1] - 2.0 * field[1, 1:-1, 1:-1, 1:-1] + field[1, 1:-1, :-2, 1:-1]
+            + field[1, 1:-1, 1:-1, 2:] - 2.0 * field[1, 1:-1, 1:-1, 1:-1] + field[1, 1:-1, 1:-1, :-2]
+        )
+        res_x = (field[3, 1:-1, 1:-1, 2:] - field[3, 1:-1, 1:-1, :-2]) / 2.0 - mu * (
+            field[2, 2:, 1:-1, 1:-1] - 2.0 * field[2, 1:-1, 1:-1, 1:-1] + field[2, :-2, 1:-1, 1:-1]
+            + field[2, 1:-1, 2:, 1:-1] - 2.0 * field[2, 1:-1, 1:-1, 1:-1] + field[2, 1:-1, :-2, 1:-1]
+            + field[2, 1:-1, 1:-1, 2:] - 2.0 * field[2, 1:-1, 1:-1, 1:-1] + field[2, 1:-1, 1:-1, :-2]
+        )
+        stokes = (res_z.abs() + res_y.abs() + res_x.abs()) / 3.0
+        return F.pad(stokes, (1, 1, 1, 1, 1, 1), mode="constant", value=0.0)
+
+    tar_z = tar.squeeze(0)
+    tar_stokes = _stokes_res(tar_z)
+    tar_z_masked = get_masked_slices(inp.squeeze(0).squeeze(0), tar_stokes, slice_idx, axis="side")
+
+    t_vmin, t_vmax = _shared_mean_std_limits([tar_z_masked], std_mult=3.0, decimals=3)
+
+    folder = "./Plots/Plot_Side_Stokes"
+    if save_mode and not os.path.exists(folder):
+        os.makedirs(folder)
+
+    model_slices = []
+    for name, model in models.items():
+        model_device = next(model.parameters()).device
+        inp_dev = inp.to(device=model_device, dtype=torch.float32)
+
+        with torch.no_grad():
+            out = model.predict(inp_dev) if hasattr(model, "predict") else model(inp_dev)
+
+        out_z = out.squeeze(0).cpu()
+        out_stokes = _stokes_res(out_z)
+        o_z_masked = get_masked_slices(inp.squeeze(0).squeeze(0).cpu(), out_stokes, slice_idx, axis="side")
+        model_slices.append((name, o_z_masked))
+
+    # Single shared scale across all models
+    m_vmin, m_vmax = _shared_mean_std_limits([m for _, m in model_slices], std_mult=3.0, decimals=3)
+
+    if save_mode:
+        plt.figure(figsize=(6, 6))
+        im_t = plt.imshow(tar_z_masked, cmap="plasma", vmin=t_vmin, vmax=t_vmax)
+        plt.axis("off")
+        cbar_t = plt.colorbar(im_t, orientation="horizontal", fraction=0.046, pad=0.04)
+        cbar_t.set_ticks(np.linspace(t_vmin, t_vmax, 5))
+        apply_scientific_colorbar(cbar_t)
+        plt.savefig(f"{folder}/{save_tag}_{sample_idx}_Target.png", dpi=300, bbox_inches="tight")
+        plt.close()
+
+        for name, o_z_masked in model_slices:
+            plt.figure(figsize=(6, 6))
+            im_m = plt.imshow(o_z_masked, cmap="plasma", vmin=m_vmin, vmax=m_vmax)
+            plt.axis("off")
+            cbar_m = plt.colorbar(im_m, orientation="horizontal", fraction=0.046, pad=0.04)
+            cbar_m.set_ticks(np.linspace(m_vmin, m_vmax, 5))
+            apply_scientific_colorbar(cbar_m)
+            plt.savefig(f"{folder}/{save_tag}_{sample_idx}_{name.replace(' ', '_')}.png", dpi=300, bbox_inches="tight")
+            plt.close()
+    else:
+        num_plots = len(model_slices) + 1
+        fig, axes = plt.subplots(1, num_plots, figsize=(5 * num_plots, 6), constrained_layout=True)
+        im0 = axes[0].imshow(tar_z_masked, cmap="plasma", vmin=t_vmin, vmax=t_vmax)
+        axes[0].axis("off")
+        axes[0].set_title("Target (Stokes)")
+        cbar0 = plt.colorbar(im0, ax=axes[0], orientation="horizontal", fraction=0.046, pad=0.04)
+        cbar0.set_ticks(np.linspace(t_vmin, t_vmax, 5))
+        apply_scientific_colorbar(cbar0)
+
+        for ax, (name, o_z_masked) in zip(axes[1:], model_slices):
+            im = ax.imshow(o_z_masked, cmap="plasma", vmin=m_vmin, vmax=m_vmax)
+            axes_title = f"{name} (Stokes)"
+            ax.set_title(axes_title)
+            ax.axis("off")
+            cbar = plt.colorbar(im, ax=ax, orientation="horizontal", fraction=0.046, pad=0.04)
+            cbar.set_ticks(np.linspace(m_vmin, m_vmax, 5))
+            apply_scientific_colorbar(cbar)
+        plt.show()
 #######################################################
 #************ MAIN:                        ***********#
 #######################################################
 
-device              = 'cpu'
-batch_size          = 1
+z_direction_only    = True
+device              = 2 #'cpu'
+batch_size          = 4
 save_mode           = True
-sample_idexes       = [11, 45]
-
-datasets        = {
-    #"Spherical Pores":      "../NN_Datasets_Grad_Dist_40_5_55/Test_Silveira_SphPore_SAug_DNorm.h5",
-    #"Spherical Grains":     "../NN_Datasets_Grad_Dist_40_5_55/Test_Silveira_SphGrain_SAug_DNorm.h5",
-    #"Cylindrical Pores":    "../NN_Datasets_Grad_Dist_40_5_55/Test_Silveira_CylinPore_SAug_DNorm.h5",
-    #"Cylindrical Grains":   "../NN_Datasets_Grad_Dist_40_5_55/Test_Silveira_CylinGrain_SAug_DNorm.h5",
-    "Bentheimer":           "../NN_Datasets_Grad_Dist_40_5_55/Test_Oliveira_Bentheimer_SAug_DNorm.h5",
-    #"Berea Buff":           "../NN_Datasets_Grad_Dist_40_5_55/Test_Oliveira_BereaBuff_SAug_DNorm.h5",
-    "Leopard":              "../NN_Datasets_Grad_Dist_40_5_55/Test_Oliveira_Leopard_SAug_DNorm.h5",
-    #"Castle Gate":          "../NN_Datasets_Grad_Dist_40_5_55/Test_Oliveira_CastleGate_SAug_DNorm.h5",
-    #"Berea Upper Gray":     "../NN_Datasets_Grad_Dist_40_5_55/Test_Oliveira_BereaUpperGray_SAug_DNorm.h5",
-    "Berea Sinter Gray":    "../NN_Datasets_Grad_Dist_40_5_55/Test_Oliveira_BereaSinterGray_SAug_DNorm.h5",
-    #"Berea":                "../NN_Datasets_Grad_Dist_40_5_55/Test_Oliveira_Berea_SAug_DNorm.h5",
+sample_idexes       = [0,1,2,3,4]#22, 5, 10, 30]
+datasets = {
+    # ID
+    "Spherical Grains":     "../NN_Datasets/Valid_SphGrain_SAug_DNorm.h5", #68
 }
-
 shape               = (120,120,120)
 
-# --- 1. DEFINE FULL MODELS ---
-models          = {}
 
-print("Loading Models predicting all components...")
+#datasets = {
+#    "Ketton 256³":          "../NN_Datasets_LBPM_SpeedUp/Test_ImpCol_Ketton_256_256_256_SAug_DNorm.h5",
+#    }
+#shape               = (256,256,256)
 
-# Load Full Danny Ko Model
-danny_f_model       = Extended_DannyKo()
-danny_f_name        = "../NN_Results/NN_Trainning_17_September_2026_02-32PM_Job28985/model_LowerValidationLoss.pth"
-danny_f_model.load_state_dict(torch.load(danny_f_name, map_location=torch.device(device), weights_only=True))
-danny_f_model.eval()
-models["Danny"] = danny_f_model
+component           = 5 # Compared component
+ 
 
-# Load Full MY_PIMODEL_1
-pinn_model          = MY_PIMODEL()
-pinn_name        = "../NN_Results/NN_Trainning_17_September_2026_03-19PM_Job28987/model_LowerValidationLoss.pth"
-pinn_model.load_state_dict(torch.load(pinn_name, map_location=torch.device(device), weights_only=True))
-pinn_model.eval()
-models["Silveira 1"] = pinn_model
+# DEFINE MODELS
+models_dict          = {}
+print("Initializing Neural Network Models...")
 
-pinn_model          = MY_PIMODEL()
-pinn_name        = "../NN_Results/NN_Trainning_21_September_2026_07-01PM_Job29841/model_LowerValidationLoss.pth"
-pinn_model.load_state_dict(torch.load(pinn_name, map_location=torch.device(device), weights_only=True))
-pinn_model.eval()
-models["Silveira 1(2)"] = pinn_model
+# Just submodels
+"""
+danny_model = Extended_DannyKo() 
+model_full_z_name = "./Trained_Models/NN_Trainning_26_August_2026_03-45PM_Job27376/model_LowerValidationLoss.pth"
+model_full_x_name = "./Trained_Models/NN_Trainning_26_August_2026_06-21PM_Job27380/model_LowerValidationLoss.pth"
+model_full_p_name = "./Trained_Models/NN_Trainning_26_August_2026_03-47PM_Job27377/model_LowerValidationLoss.pth"
 
-# Load Full MY_PIMODEL_2 
-pinn_model          = MY_PIMODEL_2()
-pinn_name        = "../NN_Results/NN_Trainning_17_September_2026_03-42PM_Job28989/model_LowerValidationLoss.pth"
-pinn_model.load_state_dict(torch.load(pinn_name, map_location=torch.device(device), weights_only=True))
-pinn_model.eval()
-models["Silveira 2"] = pinn_model
+model = SubModels_Composition( 
+   main_model=danny_model,  
+   z_name=model_full_z_name, 
+   x_name=model_full_x_name,  
+   p_name=model_full_p_name,  
+   device=device,  
+   is_eval=True 
+) 
 
-# Load Full MY_PIMODEL_3
-pinn_model          = MY_PIMODEL_3()
-pinn_name        = "../NN_Results/NN_Trainning_19_September_2026_09-23AM_Job29583/model_LowerValidationLoss.pth" #ok
-pinn_model.load_state_dict(torch.load(pinn_name, map_location=torch.device(device), weights_only=True))
-pinn_model.eval()
-models["Silveira 3"] = pinn_model
+model = model.to(device)
+models_dict["Ko et al (Composition)"] = model
+"""
 
-# Load Full MY_PIMODEL_4
-pinn_model          = MY_PIMODEL_4()
-pinn_name        = "../NN_Results/NN_Trainning_18_September_2026_07-20PM_Job29580/model_LowerValidationLoss.pth"
-pinn_model.load_state_dict(torch.load(pinn_name, map_location=torch.device(device), weights_only=True))
-pinn_model.eval()
-models["Silveira 4"] = pinn_model
+# Model with residual 
+"""
+model = Modified_DannyKo() 
 
-# --- 2. EXECUTION BLOCK ---
+model_full_z_name = "./Trained_Models/NN_Trainning_26_August_2026_03-45PM_Job27376/model_LowerValidationLoss.pth"
+model_full_x_name = "./Trained_Models/NN_Trainning_26_August_2026_06-21PM_Job27380/model_LowerValidationLoss.pth"
+model_full_p_name = "./Trained_Models/NN_Trainning_26_August_2026_03-47PM_Job27377/model_LowerValidationLoss.pth"
+model_ref_name = "../NN_Results/NN_Trainning_2_December_2026_11-11AM_Joblocal/model_LowerValidationLoss.pth"
 
-# Set the font to Times New Roman
-plt.rcParams['font.family'] = 'serif'
-plt.rcParams['font.serif'] = ['Times New Roman', 'DejaVu Serif', 'Computer Modern Roman', 'Liberation Serif', 'Bitstream Vera Serif']
+# Loading pre-trained sub-models
+model.z_model.load_state_dict(torch.load(model_full_z_name, map_location=torch.device(device), weights_only=True))
+model.x_model.load_state_dict(torch.load(model_full_x_name, map_location=torch.device(device), weights_only=True))
+model.p_model.load_state_dict(torch.load(model_full_p_name, map_location=torch.device(device), weights_only=True))
+model.load_state_dict(torch.load(model_ref_name, map_location=torch.device(device), weights_only=True))
+
+model.eval()
+model.z_model.eval()
+model.x_model.eval()
+model.y_model.eval()
+model.p_model.eval()
+
+model = model.to(device)
+models_dict["Ko et al (Residual)"] = model
+"""
+
+
+# My PINN model
+#"""
+model = MY_PIMODEL() 
+
+model_full_z_name = "./Trained_Models/NN_Trainning_26_August_2026_03-45PM_Job27376/model_LowerValidationLoss.pth"
+model_full_x_name = "./Trained_Models/NN_Trainning_26_August_2026_06-21PM_Job27380/model_LowerValidationLoss.pth"
+model_full_p_name = "./Trained_Models/NN_Trainning_26_August_2026_03-47PM_Job27377/model_LowerValidationLoss.pth"
+model_ref_name = "../NN_Results/NN_Trainning_3_December_2026_10-42AM_Joblocal/model_LowerValidationLoss.pth"
+
+# Loading pre-trained sub-models
+model.z_model.load_state_dict(torch.load(model_full_z_name, map_location=torch.device(device), weights_only=True))
+model.x_model.load_state_dict(torch.load(model_full_x_name, map_location=torch.device(device), weights_only=True))
+model.p_model.load_state_dict(torch.load(model_full_p_name, map_location=torch.device(device), weights_only=True))
+model.load_state_dict(torch.load(model_ref_name, map_location=torch.device(device), weights_only=True))
+
+model.eval()
+model.z_model.eval()
+model.x_model.eval()
+model.y_model.eval()
+model.p_model.eval()
+
+model = model.to(device)
+models_dict["My Model"] = model
+#"""
+
+# My PINN model2
+model = MY_PIMODEL_2() 
+
+model_full_z_name = "./Trained_Models/NN_Trainning_26_August_2026_03-45PM_Job27376/model_LowerValidationLoss.pth"
+model_full_x_name = "./Trained_Models/NN_Trainning_26_August_2026_06-21PM_Job27380/model_LowerValidationLoss.pth"
+model_full_p_name = "./Trained_Models/NN_Trainning_26_August_2026_03-47PM_Job27377/model_LowerValidationLoss.pth"
+model_ref_name = "../NN_Results/NN_Trainning_3_December_2026_10-40PM_Joblocal_2/model_LowerValidationLoss.pth"
+
+# Loading pre-trained sub-models
+model.z_model.load_state_dict(torch.load(model_full_z_name, map_location=torch.device(device), weights_only=True))
+model.x_model.load_state_dict(torch.load(model_full_x_name, map_location=torch.device(device), weights_only=True))
+model.p_model.load_state_dict(torch.load(model_full_p_name, map_location=torch.device(device), weights_only=True))
+model.load_state_dict(torch.load(model_ref_name, map_location=torch.device(device), weights_only=True))
+
+model.eval()
+model.z_model.eval()
+model.x_model.eval()
+model.y_model.eval()
+model.p_model.eval()
+
+model = model.to(device)
+models_dict["My Model2"] = model
+
+#"""
+# Danny Ko original model (with pressure included as input)
+model = Extended_DannyKo() 
+
+model_full_z_name = "./Trained_Models/NN_Trainning_26_August_2026_03-45PM_Job27376/model_LowerValidationLoss.pth"
+model_full_x_name = "./Trained_Models/NN_Trainning_26_August_2026_06-21PM_Job27380/model_LowerValidationLoss.pth"
+model_full_p_name = "./Trained_Models/NN_Trainning_26_August_2026_03-47PM_Job27377/model_LowerValidationLoss.pth"
+model_ref_name = "../NN_Results/NN_Trainning_2_December_2026_11-08AM_1/model_LowerValidationLoss.pth"
+
+# Loading pre-trained sub-models
+model.z_model.load_state_dict(torch.load(model_full_z_name, map_location=torch.device(device), weights_only=True))
+model.x_model.load_state_dict(torch.load(model_full_x_name, map_location=torch.device(device), weights_only=True))
+model.p_model.load_state_dict(torch.load(model_full_p_name, map_location=torch.device(device), weights_only=True))
+model.load_state_dict(torch.load(model_ref_name, map_location=torch.device(device), weights_only=True))
+
+
+model = model.to(device)
+models_dict["Ko et al (Original)"] = model
+#"""
+
+# --- Execution Block ---
+
+plt.rcParams.update({
+    "font.family": "serif",
+    "font.serif": ["Times New Roman", "Times", "DejaVu Serif"],
+    "mathtext.fontset": "stix",
+
+    "font.size": 30,          # Default font size
+    "axes.titlesize": 18,     # Plot titles
+    "axes.labelsize": 20,     # Axis labels
+    "xtick.labelsize": 20,    # X-axis tick labels
+    "ytick.labelsize": 22,    # Y-axis tick labels
+    "legend.fontsize": 14,    # Legend
+    "figure.titlesize": 20,   # Figure title
+
+    "axes.linewidth": 1.0,
+})
 
 for dataname, datapath in datasets.items():
-    print(f"Generating plots for dataset: {dataname}")
     for sample_idx in sample_idexes:
-        # Plot Magnitude
-        #Plot_Front_Comparison(models, datapath, sample_idx=sample_idx, slice_idx=shape[0]//2, save_mode=save_mode, save_tag=dataname)
-        #Plot_Side_Comparison(models, datapath, sample_idx=sample_idx, slice_idx=shape[2]//2, save_mode=save_mode, save_tag=dataname)
-        #Plot_Error_Comparison(models, datapath, sample_idx=sample_idx, slice_idx=shape[2]//2, axis='side', save_mode=save_mode, save_tag=dataname)
+        #Plot_Front_Comparison(models_dict, datapath, component, sample_idx= sample_idx, slice_idx=shape[0]//2, save_mode=save_mode, save_tag = save_tag)
+        Plot_Side_Comparison (models_dict, datapath, component, sample_idx= sample_idx, slice_idx=shape[2]//2, save_mode=save_mode, save_tag=dataname)
+        #Plot_Side_Error(models_dict, datapath, component, sample_idx= sample_idx, slice_idx=shape[2]//2, save_mode=save_mode, save_tag=dataname)
+        Plot_Side_Divergence(models_dict, datapath, sample_idx=sample_idx, slice_idx=shape[2]//2, save_mode=save_mode, save_tag=dataname)
+        Plot_Side_Stokes(models_dict, datapath, mu=0.333333, sample_idx=sample_idx, slice_idx=shape[2]//2, save_mode=save_mode, save_tag=dataname)
         
-        # Plot Divergence
-        Plot_Divergence_Comparison(models, datapath, sample_idx=sample_idx, slice_idx=shape[2]//2, axis='side', save_mode=save_mode, save_tag=dataname)
-        #Plot_Divergence_Comparison(models, datapath, sample_idx=sample_idx, slice_idx=shape[0]//2, axis='front', save_mode=save_mode, save_tag=dataname)

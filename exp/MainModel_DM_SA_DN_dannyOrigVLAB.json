@@ -1,0 +1,31 @@
+{
+  "model_name": "danny_zyxp_original",
+  "binary_input": true,
+  "NN_dataset_folder": "../NN_Datasets/",
+  "dataset_train_name": [
+    "Train_SphGrain_SAug_DNorm.h5",
+    "Train_SphPore_SAug_DNorm.h5"
+  ],
+  "dataset_valid_name": [
+    "Valid_SphGrain_SAug_DNorm.h5",
+    "Valid_SphPore_SAug_DNorm.h5"
+  ],
+  "train_fraction": 0.075,
+  "valid_fraction": 1.0,
+  "batch_size": 8,
+  "num_workers": 3,
+  "num_threads": null,
+  "device":3,
+  "N_epochs": 300,
+  "partial_epochs": 300,
+  "patience": 200,
+  "tolerance": null,
+  "learning_rate": 0.001,
+  "earlyStopping_loss": "Inc-MSE",
+  "backPropagation_loss": "Inc-MSE",
+  "optimizer": "ADAM",
+  "weight_init": null,
+  "seed": 42,
+  "train_comment": "Using the original model, to see if it is better when the new one (with residual)",
+  "NN_results_folder": null
+}
